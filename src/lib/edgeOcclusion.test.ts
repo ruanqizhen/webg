@@ -89,4 +89,58 @@ describe('computeWireSegments', () => {
     expect(segs).not.toBeNull();
     expect(segs!.map(s => s.occluded)).toEqual([false, true, false]);
   });
+
+  it('does not frost for a structure inside an inactive Case branch', () => {
+    // Case (active 'true') with a While in the 'false' branch; a wire
+    // passing over the While's rect must stay crisp — the frame is
+    // invisible, so it occludes nothing.
+    const caseNode: NodeInstance = {
+      id: 'case1', type: 'structure.case', position: { x: 0, y: 0 },
+      inputs: [], outputs: [], params: { activeCase: 'true', cases: ['true', 'false'] },
+      width: 500, height: 300,
+    };
+    // While protrudes past the Case's right edge (abs x 450..650), so if
+    // it were counted the occluded stretch would extend to ~644.
+    const whileNode: NodeInstance = {
+      id: 'while1', type: 'structure.whileLoop', position: { x: 450, y: 50 },
+      inputs: [], outputs: [], params: {}, parent: 'case1', caseId: 'false',
+      width: 200, height: 200,
+    };
+    const a = node('a', 'math.add', -100, 150);
+    const b = node('b', 'math.add', 800, 150);
+    // The Case itself is foreign and visible, so the wire still frosts
+    // over the Case rect — but the occluded stretch must end at the
+    // Case's edge (494), proving the hidden While added nothing.
+    const segs = computeWireSegments('M-100,150 C100,150 600,150 800,150', -100, 150, 800, 150, 'a', 'b', [caseNode, whileNode, a, b]);
+    expect(segs).not.toBeNull();
+    expect(segs!.map(sg => sg.occluded)).toEqual([false, true, false]);
+    const mid = endpoints(segs![1].d);
+    expect(mid[0].x).toBeCloseTo(6, 0);
+    expect(mid[1].x).toBeCloseTo(494, 0);
+  });
+
+  it('returns null when the only crossed structure is in an inactive branch', () => {
+    // Wire endpoints inside the Case's active branch, crossing only the
+    // hidden While: no visible foreign structure, no segments.
+    const caseNode: NodeInstance = {
+      id: 'case1', type: 'structure.case', position: { x: 0, y: 0 },
+      inputs: [], outputs: [], params: { activeCase: 'true', cases: ['true', 'false'] },
+      width: 500, height: 300,
+    };
+    const whileNode: NodeInstance = {
+      id: 'while1', type: 'structure.whileLoop', position: { x: 100, y: 50 },
+      inputs: [], outputs: [], params: {}, parent: 'case1', caseId: 'false',
+      width: 200, height: 200,
+    };
+    const a: NodeInstance = {
+      id: 'a', type: 'math.add', position: { x: 20, y: 150 },
+      inputs: [], outputs: [], params: {}, parent: 'case1', caseId: 'true',
+    };
+    const b: NodeInstance = {
+      id: 'b', type: 'math.add', position: { x: 400, y: 150 },
+      inputs: [], outputs: [], params: {}, parent: 'case1', caseId: 'true',
+    };
+    const segs = computeWireSegments('M20,150 C150,150 300,150 400,150', 20, 150, 400, 150, 'a', 'b', [caseNode, whileNode, a, b]);
+    expect(segs).toBeNull();
+  });
 });

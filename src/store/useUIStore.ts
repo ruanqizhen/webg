@@ -22,6 +22,11 @@ interface UIState {
   setSelectedEdgeId: (id: string | null) => void;
 }
 
+// Selection mutual exclusion: selecting something (non-empty) clears the
+// other kinds, but DEselecting (null / empty) only clears its own kind.
+// ReactFlow reports node and edge selection as independent change streams,
+// so a deselect arriving after the other kind was just selected must not
+// wipe that fresh selection.
 export const useUIStore = create<UIState>((set) => ({
   viewMode: 'logic',
   selectedNodeId: null,
@@ -36,13 +41,17 @@ export const useUIStore = create<UIState>((set) => ({
 
   setSelectedNodeId: (id) =>
     set((state) => {
-      if (state.selectedNodeId === id && state.selectedNodeIds.length === (id ? 1 : 0)) {
+      if (!id) {
+        if (state.selectedNodeId === null && state.selectedNodeIds.length === 0) return state;
+        return { ...state, selectedNodeId: null, selectedNodeIds: [] };
+      }
+      if (state.selectedNodeId === id && state.selectedNodeIds.length === 1) {
         return state;
       }
       return {
         ...state,
         selectedNodeId: id,
-        selectedNodeIds: id ? [id] : [],
+        selectedNodeIds: [id],
         selectedControlId: null,
         selectedEdgeId: null,
       };
@@ -56,8 +65,8 @@ export const useUIStore = create<UIState>((set) => ({
       return {
         selectedNodeIds: ids,
         selectedNodeId: ids.length === 1 ? ids[0] : null,
-        selectedControlId: null,
-        selectedEdgeId: null,
+        // Only a non-empty result claims the selection from other kinds.
+        ...(ids.length > 0 ? { selectedControlId: null, selectedEdgeId: null } : {}),
       };
     }),
 
@@ -74,8 +83,7 @@ export const useUIStore = create<UIState>((set) => ({
         ...state,
         selectedNodeIds: ids,
         selectedNodeId: ids.length === 1 ? ids[0] : null,
-        selectedControlId: null,
-        selectedEdgeId: null,
+        ...(ids.length > 0 ? { selectedControlId: null, selectedEdgeId: null } : {}),
       };
     }),
 
@@ -88,18 +96,26 @@ export const useUIStore = create<UIState>((set) => ({
     }),
 
   setSelectedControlId: (id) =>
-    set({
-      selectedControlId: id,
-      selectedNodeId: null,
-      selectedNodeIds: [],
-      selectedEdgeId: null,
-    }),
+    set((state) =>
+      id
+        ? {
+            selectedControlId: id,
+            selectedNodeId: null,
+            selectedNodeIds: [],
+            selectedEdgeId: null,
+          }
+        : { ...state, selectedControlId: null },
+    ),
 
   setSelectedEdgeId: (id) =>
-    set({
-      selectedEdgeId: id,
-      selectedNodeId: null,
-      selectedNodeIds: [],
-      selectedControlId: null,
-    }),
+    set((state) =>
+      id
+        ? {
+            selectedEdgeId: id,
+            selectedNodeId: null,
+            selectedNodeIds: [],
+            selectedControlId: null,
+          }
+        : { ...state, selectedEdgeId: null },
+    ),
 }));

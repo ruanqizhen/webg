@@ -49,8 +49,18 @@ function IdeLayoutInner() {
     }
   }, [reactFlow]);
 
+  const getPastePosition = useCallback(
+    () =>
+      reactFlow.screenToFlowPosition({
+        x: window.innerWidth / 2,
+        y: window.innerHeight / 2,
+      }),
+    [reactFlow]
+  );
+
   useKeyboardShortcuts({
     onZoomFit: handleZoomFit,
+    getPastePosition,
   });
 
   // Ctrl+F / Ctrl+P to open search, ? for cheatsheet

@@ -77,6 +77,28 @@ function resolveEdgeVisuals(
 // the frosted treatment; the rest of the same wire renders unchanged.
 const FROST_OPACITY = 0.35;
 
+// Filter region for one frosted segment: its path bbox padded enough for
+// the blur radius, in userSpace units so near-horizontal segments (bbox
+// height ≈ stroke width) don't clip the blur into a hard edge.
+function segmentFilterRegion(d: string) {
+  const nums = d.match(/-?[\d.]+(?:e[-+]?\d+)?/gi)?.map(Number) ?? [];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i + 1 < nums.length; i += 2) {
+    minX = Math.min(minX, nums[i]);
+    maxX = Math.max(maxX, nums[i]);
+    minY = Math.min(minY, nums[i + 1]);
+    maxY = Math.max(maxY, nums[i + 1]);
+  }
+  if (!isFinite(minX)) return { x: 0, y: 0, width: 0, height: 0 };
+  const pad = 12;
+  return {
+    x: minX - pad,
+    y: minY - pad,
+    width: (maxX - minX) + pad * 2,
+    height: (maxY - minY) + pad * 2,
+  };
+}
+
 export function CustomEdge({
   source,
   target,
@@ -100,8 +122,9 @@ export function CustomEdge({
     targetPosition,
   });
 
-  const { setSelectedEdgeId, selectedEdgeId } = useUIStore();
-  const { removeEdge } = useGraphStore();
+  const setSelectedEdgeId = useUIStore(s => s.setSelectedEdgeId);
+  const selectedEdgeId = useUIStore(s => s.selectedEdgeId);
+  const removeEdge = useGraphStore(s => s.removeEdge);
 
   const [showMenu, setShowMenu] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
@@ -114,15 +137,38 @@ export function CustomEdge({
     setShowMenu(true);
   };
 
-  // Subscribe so color updates reactively when node types change
-  const allNodes = useGraphStore((s) => s.nodes);
-  const allEdges = useGraphStore((s) => s.edges);
-  const allUiControls = useGraphStore((s) => s.uiControls);
+  // Visuals and occlusion are keyed on derived primitives so drag ticks
+  // of unrelated nodes don't re-render every edge or recompute wire
+  // geometry: the selectors run on store changes, but zustand only
+  // re-renders when the returned string actually changes.
+  const visualsKey = useGraphStore(s => {
+    const v = resolveEdgeVisuals(source, sourceHandleId, s.nodes, s.edges, s.uiControls);
+    return `${v.strokeColor}|${v.isArrayBase}|${v.arrayModifiers}`;
+  });
+  const [strokeColor, isArrayBaseKey, arrayModifiersKey] = visualsKey.split('|');
+  const isArrayBase = isArrayBaseKey === 'true';
+  const arrayModifiers = Number(arrayModifiersKey);
 
-  const { strokeColor, isArrayBase, arrayModifiers } = useMemo(
-    () => resolveEdgeVisuals(source, sourceHandleId, allNodes, allEdges, allUiControls),
-    [source, sourceHandleId, allNodes, allEdges, allUiControls]
-  );
+  // Occlusion depends only on structure geometry/visibility and on the
+  // endpoints' ancestor chains (belongsTo), not on other nodes' positions.
+  const occlusionKey = useGraphStore(s => {
+    let key = '';
+    for (const n of s.nodes) {
+      if (n.type?.startsWith('structure.')) {
+        key += `${n.id}:${n.parent ?? ''}:${n.caseId ?? ''}:${n.position?.x},${n.position?.y},${n.width},${n.height},${n.params?.activeCase ?? ''};`;
+      }
+    }
+    for (const endpointId of [source, target]) {
+      key += '|';
+      let cur = s.nodes.find(n => n.id === endpointId);
+      let guard = 0;
+      while (cur && guard++ < 100) {
+        key += `${cur.id}<`;
+        cur = cur.parent ? s.nodes.find(n => n.id === cur!.parent) : undefined;
+      }
+    }
+    return key;
+  });
 
   const isSelected = selectedEdgeId === id;
   const isArray = (isArrayBase ? 1 : 0) + arrayModifiers > 0;
@@ -132,28 +178,30 @@ export function CustomEdge({
   // renders unchanged. A selected wire always renders as one crisp path
   // so it stays legible.
   const segments = useMemo(
-    () => computeWireSegments(edgePath, sourceX, sourceY, targetX, targetY, source, target, allNodes),
-    [edgePath, sourceX, sourceY, targetX, targetY, source, target, allNodes]
+    () => computeWireSegments(edgePath, sourceX, sourceY, targetX, targetY, source, target, useGraphStore.getState().nodes),
+    // occlusionKey captures everything computeWireSegments reads from the
+    // store; allNodes identity alone would recompute on every drag tick.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [edgePath, sourceX, sourceY, targetX, targetY, source, target, occlusionKey]
   );
   const useSegments = segments !== null && !isSelected;
-  const hasFrost = useSegments && segments.some(s => s.occluded);
 
   return (
     <>
-      {hasFrost && (
-        <defs>
-          <filter id="webg-wire-frost" x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="2.2" />
-          </filter>
-        </defs>
-      )}
       <g onClick={() => setSelectedEdgeId(id)} onContextMenu={handleContextMenu} style={{ cursor: 'pointer' }}>
         {useSegments ? (
-          segments.map((seg, i) => {
+          <>
+          {segments.map((seg, i) => {
             const isLast = i === segments.length - 1;
             // The final segment keeps its arrowhead crisp: a filter would
             // blur the marker too, so it only gets the opacity treatment.
             const blurred = seg.occluded && !isLast;
+            // Unique filter id per edge+segment (a shared id duplicates in
+            // the DOM and url(#) resolves to the first match), with a
+            // userSpace region padded around the segment bbox — a
+            // percentage region clips the blur on near-horizontal segments
+            // whose bbox height is barely the stroke width.
+            const filterId = `webg-wire-frost-${id.replace(/[^a-zA-Z0-9_-]/g, '-')}-${i}`;
             const segStyle = (stroke: string, width: number) => ({
               ...style,
               stroke,
@@ -161,10 +209,17 @@ export function CustomEdge({
               animation: 'none',
               strokeDasharray: 'none',
               opacity: seg.occluded ? FROST_OPACITY : 1,
-              filter: blurred ? 'url(#webg-wire-frost)' : undefined,
+              filter: blurred ? `url(#${filterId})` : undefined,
             });
             return (
               <g key={i}>
+                {blurred && (
+                  <defs>
+                    <filter id={filterId} filterUnits="userSpaceOnUse" {...segmentFilterRegion(seg.d)}>
+                      <feGaussianBlur stdDeviation="2.2" />
+                    </filter>
+                  </defs>
+                )}
                 {isArray ? (
                   <>
                     <path d={seg.d} fill="none" markerEnd={isLast ? markerEnd : undefined} style={segStyle(strokeColor, 5)} />
@@ -175,7 +230,11 @@ export function CustomEdge({
                 )}
               </g>
             );
-          })
+          })}
+          {/* Wide invisible interaction path, like BaseEdge's: frosted
+              segments are only 3-5px wide and nearly unclickable without it. */}
+          <path d={edgePath} fill="none" stroke="transparent" strokeWidth={20} style={{ pointerEvents: 'stroke' }} />
+          </>
         ) : (
           <>
             {isArray && !isSelected && (

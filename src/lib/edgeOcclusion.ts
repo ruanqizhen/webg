@@ -1,4 +1,5 @@
 import type { NodeInstance } from '../types/graph';
+import { isHiddenByCase } from './nodeVisibility';
 
 // ── Per-segment occlusion for wires passing behind structures ──────────
 // The structure backdrop sits below the edges layer (zIndex -1), so a wire
@@ -185,7 +186,11 @@ export function computeWireSegments(
   sourceId: string, targetId: string,
   allNodes: NodeInstance[],
 ): WireSegment[] | null {
-  const structures = allNodes.filter(n => n.type?.startsWith('structure.'));
+  // Structures inside an inactive Case branch are not rendered, so they
+  // must not frost wires either — an invisible frame occludes nothing.
+  const structures = allNodes.filter(
+    n => n.type?.startsWith('structure.') && !isHiddenByCase(allNodes, n),
+  );
   if (structures.length === 0) return null;
 
   const curve = parseCubic(edgePath, sourceX, sourceY, targetX, targetY);

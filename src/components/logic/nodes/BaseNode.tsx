@@ -306,7 +306,7 @@ function OptimizedHandle({ nodeId, port, position, topPct, isInput, colorOverrid
 interface ArrayConstantProps {
   id: string;
   node: NodeInstance | undefined;
-  updateNode: (id: string, updates: Partial<NodeInstance>) => void;
+  updateNode: (id: string, updates: Partial<NodeInstance>, skipHistory?: boolean) => void;
   nodeState: string;
   isCurrentStep: boolean;
   selected: boolean;
@@ -317,9 +317,12 @@ function ArrayConstantNode({ id, node, updateNode, nodeState, isCurrentStep, sel
   const paramValue = Array.isArray(node?.params?.value) ? node.params.value : [];
   const elementType = node?.params?.elementType;
   const outPort = node?.outputs?.[0] || { name: 'value', type: 'array' };
+  // Index is capped at length: the slot at `length` is the append slot.
+  // Anything beyond would write a sparse array (serialized as nulls).
+  const effectiveIndex = Math.min(arrayIndex, paramValue.length);
 
   // Inner constant value proxy
-  let innerVal = paramValue[arrayIndex];
+  let innerVal = paramValue[effectiveIndex];
   if (innerVal === undefined) {
       if (elementType === 'source.number') innerVal = 0;
       else if (elementType === 'source.boolean') innerVal = false;
@@ -330,10 +333,16 @@ function ArrayConstantNode({ id, node, updateNode, nodeState, isCurrentStep, sel
      let val = e.target.value;
      if (elementType === 'source.number') val = Number(val);
      if (elementType === 'source.boolean') val = e.target.checked;
-     
+
      const newArr = [...paramValue];
-     newArr[arrayIndex] = val;
-     updateNode(id, { params: { ...node?.params, value: newArr } });
+     newArr[effectiveIndex] = val;
+     // skipHistory: one entry per focus session (pushed on focus below),
+     // not one per keystroke.
+     updateNode(id, { params: { ...node?.params, value: newArr } }, true);
+  };
+
+  const handleInnerFocus = () => {
+     useGraphStore.getState().pushHistory();
   };
 
   const ringCls = stateRingClass(nodeState, !!selected, isCurrentStep);
@@ -341,16 +350,16 @@ function ArrayConstantNode({ id, node, updateNode, nodeState, isCurrentStep, sel
   return (
     <div className={`flex flex-row bg-[#F3F4F6] border-2 border-[#D1D5DB] rounded-sm overflow-hidden shadow-sm pointer-events-auto ${ringCls}`} style={{ width: 120, height: 40 }}>
        <div className="w-8 flex flex-col items-stretch border-r border-[#D1D5DB] bg-[#E5E7EB] shrink-0">
-          <button onPointerDown={e => { e.stopPropagation(); setArrayIndex(a => Math.max(0, a+1)); }} className="flex-1 flex items-center justify-center hover:bg-[#D1D5DB] border-b border-[#D1D5DB] text-[8px] cursor-pointer">▲</button>
-          <div className="flex-1 flex items-center justify-center text-[10px] font-mono font-bold">{arrayIndex}</div>
+          <button onPointerDown={e => { e.stopPropagation(); setArrayIndex(a => Math.min(paramValue.length, a+1)); }} className="flex-1 flex items-center justify-center hover:bg-[#D1D5DB] border-b border-[#D1D5DB] text-[8px] cursor-pointer">▲</button>
+          <div className="flex-1 flex items-center justify-center text-[10px] font-mono font-bold">{effectiveIndex}</div>
           <button onPointerDown={e => { e.stopPropagation(); setArrayIndex(a => Math.max(0, a-1)); }} className="flex-1 flex items-center justify-center hover:bg-[#D1D5DB] border-t border-[#D1D5DB] text-[8px] cursor-pointer">▼</button>
        </div>
        <div className="flex-1 flex items-center justify-center p-1 relative overflow-hidden bg-[#fff]">
           {elementType ? (
              <div className="w-full h-full relative" onContextMenu={e => e.stopPropagation()}>
-               {elementType === 'source.number' && <input type="number" value={innerVal ?? ''} onChange={handleInnerChange} onPointerDown={e => e.stopPropagation()} className="w-full h-full text-center bg-[#FFECB3] border border-[#FFCA28] text-xs font-mono font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 nodrag" />}
-               {elementType === 'source.string' && <input type="text" value={innerVal ?? ''} onChange={handleInnerChange} onPointerDown={e => e.stopPropagation()} className="w-full h-full px-1 text-left bg-[#FCE4EC] border border-[#F48FB1] text-xs font-mono focus:outline-none focus:ring-1 focus:ring-pink-500 nodrag" />}
-               {elementType === 'source.boolean' && <label className="w-full h-full flex items-center justify-center bg-[#E8F5E9] border border-[#A5D6A7] cursor-pointer nodrag"><input type="checkbox" checked={!!innerVal} onChange={handleInnerChange} onPointerDown={e => e.stopPropagation()} className="mr-1" /><span className="text-[10px] font-bold text-green-800">{innerVal ? 'T' : 'F'}</span></label>}
+               {elementType === 'source.number' && <input type="number" value={innerVal ?? ''} onChange={handleInnerChange} onFocus={handleInnerFocus} onPointerDown={e => e.stopPropagation()} className="w-full h-full text-center bg-[#FFECB3] border border-[#FFCA28] text-xs font-mono font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 nodrag" />}
+               {elementType === 'source.string' && <input type="text" value={innerVal ?? ''} onChange={handleInnerChange} onFocus={handleInnerFocus} onPointerDown={e => e.stopPropagation()} className="w-full h-full px-1 text-left bg-[#FCE4EC] border border-[#F48FB1] text-xs font-mono focus:outline-none focus:ring-1 focus:ring-pink-500 nodrag" />}
+               {elementType === 'source.boolean' && <label className="w-full h-full flex items-center justify-center bg-[#E8F5E9] border border-[#A5D6A7] cursor-pointer nodrag"><input type="checkbox" checked={!!innerVal} onChange={handleInnerChange} onFocus={handleInnerFocus} onPointerDown={e => e.stopPropagation()} className="mr-1" /><span className="text-[10px] font-bold text-green-800">{innerVal ? 'T' : 'F'}</span></label>}
              </div>
           ) : (
              <span className="text-[8px] text-muted-foreground font-semibold uppercase text-center border border-dashed border-border w-full h-full flex items-center justify-center rounded-sm">Drop</span>
@@ -506,7 +515,7 @@ export function BaseNode({ id, data, type, selected }: NodeProps<BaseNodeData>) 
       <div
         className={`group relative cursor-pointer transition-all rounded-lg ${ringCls}`}
         style={{ width: w, height: h }}
-        onClick={() => setSelectedNodeId(id)}
+        onClick={(e) => { if (!e.shiftKey) setSelectedNodeId(id); }}
         onContextMenu={handleContextMenu}
         title={def.label}
       >
@@ -610,7 +619,7 @@ export function BaseNode({ id, data, type, selected }: NodeProps<BaseNodeData>) 
   return (
     <div
       className={`flex flex-col rounded-md shadow-sm bg-card border border-border overflow-hidden min-w-[120px] transition-colors ${stateBorder}`}
-      onClick={() => setSelectedNodeId(id)}
+      onClick={(e) => { if (!e.shiftKey) setSelectedNodeId(id); }}
       onContextMenu={handleContextMenu}
     >
       <div className="px-2.5 py-1 text-white text-xs font-medium flex justify-between items-center"
