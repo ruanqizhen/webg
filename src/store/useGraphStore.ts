@@ -73,6 +73,42 @@ export const useGraphStore = create<GraphState>((set, get) => {
     redoStacks[currentDocKey] = []; // Clear redo stack on new action
   };
 
+  // All node ids a deletion takes with it: the roots, every descendant,
+  // and the partner of any shift register caught in the set (an SR pair
+  // is one logical unit — deleting a structure that holds one side must
+  // not orphan the other). Iterates to a fixpoint because a partner's
+  // subtree can itself contain further SRs.
+  const collectRemovalSet = (nodes: NodeInstance[], rootIds: string[]): Set<string> => {
+    const idsToRemove = new Set<string>();
+    const collectDescendants = (parentId: string) => {
+      if (idsToRemove.has(parentId)) return;
+      idsToRemove.add(parentId);
+      for (const n of nodes) {
+        if (n.parent === parentId) collectDescendants(n.id);
+      }
+    };
+    for (const id of rootIds) collectDescendants(id);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const id of [...idsToRemove]) {
+        const node = nodes.find(n => n.id === id);
+        if (node?.type === 'io.shiftRegister' && node.params?.pairId) {
+          const pairNode = nodes.find(n =>
+            n.id !== id &&
+            n.type === 'io.shiftRegister' &&
+            n.params?.pairId === node.params.pairId
+          );
+          if (pairNode && !idsToRemove.has(pairNode.id)) {
+            collectDescendants(pairNode.id);
+            grew = true;
+          }
+        }
+      }
+    }
+    return idsToRemove;
+  };
+
   return {
     nodes: [],
     edges: [],
@@ -95,29 +131,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
       // Clear type errors involving this node
       try { useTypeErrorStore.getState().removeByNode(id); } catch {}
       set((state) => {
-        const idsToRemove = new Set<string>();
-        const collectDescendants = (parentId: string) => {
-          idsToRemove.add(parentId);
-          for (const n of state.nodes) {
-            if (n.parent === parentId && !idsToRemove.has(n.id)) {
-              collectDescendants(n.id);
-            }
-          }
-        };
-        collectDescendants(id);
-
-        const node = state.nodes.find(n => n.id === id);
-        if (node?.type === 'io.shiftRegister' && node.params?.pairId) {
-          const pairNode = state.nodes.find(n =>
-            n.id !== id &&
-            n.type === 'io.shiftRegister' &&
-            n.params?.pairId === node.params.pairId
-          );
-          if (pairNode && !idsToRemove.has(pairNode.id)) {
-            collectDescendants(pairNode.id);
-          }
-        }
-
+        const idsToRemove = collectRemovalSet(state.nodes, [id]);
         const nodes = state.nodes.filter(n => !idsToRemove.has(n.id));
         const edges = state.edges.filter(e => !idsToRemove.has(e.sourceNode) && !idsToRemove.has(e.targetNode));
         const uiControls = state.uiControls.filter(c => !idsToRemove.has(c.bindingNodeId));
@@ -146,32 +160,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
       saveToHistory();
       ids.forEach(id => { try { useTypeErrorStore.getState().removeByNode(id); } catch {} });
       set((state) => {
-        const idsToRemove = new Set<string>();
-        const collectDescendants = (parentId: string) => {
-          idsToRemove.add(parentId);
-          for (const n of state.nodes) {
-            if (n.parent === parentId && !idsToRemove.has(n.id)) {
-              collectDescendants(n.id);
-            }
-          }
-        };
-        for (const id of ids) {
-          if (!idsToRemove.has(id)) collectDescendants(id);
-        }
-        // Include paired SRs for any SR in the set
-        for (const id of [...idsToRemove]) {
-          const node = state.nodes.find(n => n.id === id);
-          if (node?.type === 'io.shiftRegister' && node.params?.pairId) {
-            const pairNode = state.nodes.find(n =>
-              n.id !== id &&
-              n.type === 'io.shiftRegister' &&
-              n.params?.pairId === node.params.pairId
-            );
-            if (pairNode && !idsToRemove.has(pairNode.id)) {
-              collectDescendants(pairNode.id);
-            }
-          }
-        }
+        const idsToRemove = collectRemovalSet(state.nodes, ids);
         const nodes = state.nodes.filter(n => !idsToRemove.has(n.id));
         const edges = state.edges.filter(e => !idsToRemove.has(e.sourceNode) && !idsToRemove.has(e.targetNode));
         const uiControls = state.uiControls.filter(c => !idsToRemove.has(c.bindingNodeId));
@@ -213,19 +202,40 @@ export const useGraphStore = create<GraphState>((set, get) => {
           return !!port?.isInternal;
         };
 
-        const isBoundaryCrossing = (source: NodeInstance, target: NodeInstance, sourcePort: string, targetPort: string): boolean => {
-          if (source.parent === target.parent) return false;
-          
-          // Check if source is the parent of target AND the port is internal
-          if (source.id === target.parent && isInternalPort(source.type, sourcePort, 'output')) return false;
-          
-          // Check if target is the parent of source AND the port is internal (e.g. while loop stop)
-          if (target.id === source.parent && isInternalPort(target.type, targetPort, 'input')) return false;
-          
-          return true;
+        // Ancestor structure ids, innermost first. A wire needs a tunnel
+        // at every structure boundary it crosses: exiting each source
+        // ancestor the target doesn't share, then entering each target
+        // ancestor the source doesn't share. (The old code only looked
+        // at the immediate parents, so a wire out of a doubly-nested
+        // structure crossed the outer frame with no tunnel there.)
+        const ancestorChain = (node: NodeInstance): string[] => {
+          const chain: string[] = [];
+          const seen = new Set<string>([node.id]);
+          let cur = node.parent;
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            chain.push(cur);
+            cur = state.nodes.find(n => n.id === cur)?.parent;
+          }
+          return chain;
         };
 
-        if (sourceNode && targetNode && isBoundaryCrossing(sourceNode, targetNode, newEdge.sourcePort, newEdge.targetPort)) {
+        // Internal structure ports (loop i, while stop, …) wire straight
+        // to children of that structure — no tunnel.
+        const isInternalWire = !!sourceNode && !!targetNode && (
+          (sourceNode.id === targetNode.parent && isInternalPort(sourceNode.type, newEdge.sourcePort, 'output')) ||
+          (targetNode.id === sourceNode.parent && isInternalPort(targetNode.type, newEdge.targetPort, 'input'))
+        );
+
+        const sourceChain = sourceNode ? ancestorChain(sourceNode) : [];
+        const targetChain = targetNode ? ancestorChain(targetNode) : [];
+        // Exit tunnels in wire order: innermost frame first.
+        const exitBoundaries = sourceChain.filter(id => !targetChain.includes(id));
+        // Entry tunnels in wire order: outermost frame first.
+        const entryBoundaries = targetChain.filter(id => !sourceChain.includes(id)).reverse();
+        const crossesBoundary = !isInternalWire && (exitBoundaries.length > 0 || entryBoundaries.length > 0);
+
+        if (sourceNode && targetNode && crossesBoundary) {
           const getGlobalPos = (n: any) => {
              let x = n.position?.x || 0;
              let y = n.position?.y || 0;
@@ -281,59 +291,39 @@ export const useGraphStore = create<GraphState>((set, get) => {
             return { tunnelId, tunnelNode };
           };
 
-          const bothHaveParents = !!sourceNode.parent && !!targetNode.parent;
-
-          if (bothHaveParents && sourceNode.parent !== targetNode.parent) {
-            // Both nodes are inside different structures: create two tunnels
-            const outTunnel = spawnTunnel(sourceNode.parent!, false);
-            const inTunnel = spawnTunnel(targetNode.parent!, true);
-            const edge1: Edge = {
-              id: `e_${newEdge.sourceNode}_${newEdge.sourcePort}-${outTunnel.tunnelId}_input`,
-              sourceNode: newEdge.sourceNode,
-              sourcePort: newEdge.sourcePort,
-              targetNode: outTunnel.tunnelId,
+          // One tunnel per crossed boundary, chained in wire order:
+          // source → exit tunnels (inner→outer) → entry tunnels
+          // (outer→inner) → target. One-level cases produce exactly the
+          // single tunnel (or exit+entry pair) the old code produced.
+          const tunnels = [
+            ...exitBoundaries.map(parentId => spawnTunnel(parentId, false)),
+            ...entryBoundaries.map(parentId => spawnTunnel(parentId, true)),
+          ];
+          const chainEdges: Edge[] = [];
+          let prevNode = newEdge.sourceNode;
+          let prevPort = newEdge.sourcePort;
+          for (const t of tunnels) {
+            chainEdges.push({
+              id: `e_${prevNode}_${prevPort}-${t.tunnelId}_input`,
+              sourceNode: prevNode,
+              sourcePort: prevPort,
+              targetNode: t.tunnelId,
               targetPort: 'input'
-            };
-            const edgeMid: Edge = {
-              id: `e_${outTunnel.tunnelId}_output-${inTunnel.tunnelId}_input`,
-              sourceNode: outTunnel.tunnelId,
-              sourcePort: 'output',
-              targetNode: inTunnel.tunnelId,
-              targetPort: 'input'
-            };
-            const edge2: Edge = {
-              id: `e_${inTunnel.tunnelId}_output-${newEdge.targetNode}_${newEdge.targetPort}`,
-              sourceNode: inTunnel.tunnelId,
-              sourcePort: 'output',
-              targetNode: newEdge.targetNode,
-              targetPort: newEdge.targetPort
-            };
-            return {
-              nodes: [...state.nodes, outTunnel.tunnelNode, inTunnel.tunnelNode],
-              edges: [...filteredEdges, edge1, edgeMid, edge2]
-            };
-          } else {
-            // One node is inside a structure, the other is outside
-            const isInputTunnel = !!targetNode.parent && targetNode.parent !== sourceNode.parent;
-            const tunnelParent = isInputTunnel ? targetNode.parent! : sourceNode.parent!;
-            const tunnel = spawnTunnel(tunnelParent, isInputTunnel);
-
-            const edge1: Edge = {
-              id: `e_${newEdge.sourceNode}_${newEdge.sourcePort}-${tunnel.tunnelId}_input`,
-              sourceNode: newEdge.sourceNode,
-              sourcePort: newEdge.sourcePort,
-              targetNode: tunnel.tunnelId,
-              targetPort: 'input'
-            };
-            const edge2: Edge = {
-              id: `e_${tunnel.tunnelId}_output-${newEdge.targetNode}_${newEdge.targetPort}`,
-              sourceNode: tunnel.tunnelId,
-              sourcePort: 'output',
-              targetNode: newEdge.targetNode,
-              targetPort: newEdge.targetPort
-            };
-            return { nodes: [...state.nodes, tunnel.tunnelNode], edges: [...filteredEdges, edge1, edge2] };
+            });
+            prevNode = t.tunnelId;
+            prevPort = 'output';
           }
+          chainEdges.push({
+            id: `e_${prevNode}_${prevPort}-${newEdge.targetNode}_${newEdge.targetPort}`,
+            sourceNode: prevNode,
+            sourcePort: prevPort,
+            targetNode: newEdge.targetNode,
+            targetPort: newEdge.targetPort
+          });
+          return {
+            nodes: [...state.nodes, ...tunnels.map(t => t.tunnelNode)],
+            edges: [...filteredEdges, ...chainEdges]
+          };
         }
 
         return { edges: [...filteredEdges, newEdge] };
@@ -345,7 +335,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
       set((state) => {
         const edge = state.edges.find(e => e.id === id);
         if (edge) {
-          try { useTypeErrorStore.getState().removeError(edge.targetNode, edge.targetPort); } catch {}
+          try { useTypeErrorStore.getState().removeError(edge.targetNode, edge.targetPort, edge.sourceNode, edge.sourcePort); } catch {}
         }
         return { edges: state.edges.filter(e => e.id !== id) };
       });
@@ -356,7 +346,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
       saveToHistory();
       set((state) => {
         const toRemove = state.edges.filter(e => ids.includes(e.id));
-        toRemove.forEach(e => { try { useTypeErrorStore.getState().removeError(e.targetNode, e.targetPort); } catch {} });
+        toRemove.forEach(e => { try { useTypeErrorStore.getState().removeError(e.targetNode, e.targetPort, e.sourceNode, e.sourcePort); } catch {} });
         return { edges: state.edges.filter(e => !ids.includes(e.id)) };
       });
     },
@@ -433,14 +423,20 @@ export const useGraphStore = create<GraphState>((set, get) => {
     copyNode: (nodeId) => {
       const state = get();
       const node = state.nodes.find(n => n.id === nodeId);
-      const control = state.uiControls.find(c => c.bindingNodeId === nodeId);
-
-      if (node) {
-        clipboard = {
-          node: { ...node, id: '', position: { x: 0, y: 0 } },
-          control: control ? { ...control, id: '', bindingNodeId: '' } : null
-        };
+      if (!node) return;
+      // A structure copied alone must bring its contents — route through
+      // the multi-node clipboard, which expands to all descendants.
+      if (state.nodes.some(n => n.parent === nodeId)) {
+        get().copyNodes([nodeId]);
+        return;
       }
+      const control = state.uiControls.find(c => c.bindingNodeId === nodeId);
+      clipboard = {
+        node: { ...node, id: '', position: { x: 0, y: 0 } },
+        control: control ? { ...control, id: '', bindingNodeId: '' } : null
+      };
+      // Paste prefers the multi clipboard; a stale one would shadow this copy.
+      multiClipboard = null;
     },
 
     pasteNode: (position) => {
@@ -457,7 +453,16 @@ export const useGraphStore = create<GraphState>((set, get) => {
         position: { ...position },
         inputs: [...clipboard.node.inputs],
         outputs: [...clipboard.node.outputs],
-        params: { ...clipboard.node.params }
+        // A lone pasted node lands at top level: its old parent/caseId
+        // belong to the source structure (possibly in another VI, where
+        // the parent id dangles), and a copied shift register must not
+        // share its pairId with the original.
+        parent: undefined,
+        caseId: undefined,
+        params: {
+          ...clipboard.node.params,
+          ...(clipboard.node.params?.pairId ? { pairId: generateId() } : {}),
+        }
       };
 
       // Save history once and perform both operations together
@@ -486,7 +491,19 @@ export const useGraphStore = create<GraphState>((set, get) => {
 
     copyNodes: (nodeIds: string[]) => {
       const state = get();
-      const selectedIds = new Set(nodeIds);
+      // Expand the selection to all descendants: copying a structure
+      // alone must bring its contents, not paste an empty frame.
+      const selectedIds = new Set<string>();
+      const collect = (id: string) => {
+        if (selectedIds.has(id)) return;
+        selectedIds.add(id);
+        for (const n of state.nodes) {
+          if (n.parent === id) collect(n.id);
+        }
+      };
+      for (const id of nodeIds) {
+        if (state.nodes.some(n => n.id === id)) collect(id);
+      }
       const subNodes = state.nodes.filter(n => selectedIds.has(n.id));
       const subEdges = state.edges.filter(e => selectedIds.has(e.sourceNode) && selectedIds.has(e.targetNode));
       const subControls = state.uiControls.filter(c => selectedIds.has(c.bindingNodeId));
@@ -498,32 +515,62 @@ export const useGraphStore = create<GraphState>((set, get) => {
           edges: subEdges.map(e => deepClone(e)),
           uiControls: subControls.map(c => deepClone(c)),
         };
+        // Paste prefers this clipboard; drop any stale single copy.
+        clipboard = null;
       }
     },
 
     pasteNodes: (position) => {
       if (multiClipboard && multiClipboard.nodes.length > 0) {
         const idMap = new Map<string, string>();
+        const pairMap = new Map<string, string>();
         const newNodes: NodeInstance[] = [];
         const newControls: UIControl[] = [];
-        const minX = Math.min(...multiClipboard.nodes.map(n => n.position?.x ?? 0));
-        const minY = Math.min(...multiClipboard.nodes.map(n => n.position?.y ?? 0));
+        const clipboardIds = new Set(multiClipboard.nodes.map(n => n.id));
+        // Nodes whose parent is also being pasted keep their relative
+        // position inside the pasted frame; only nodes landing at top
+        // level (no parent, or parent left behind in the source) get
+        // the paste offset. The old offset math mixed relative and
+        // absolute coordinates and shifted children inside their frame.
+        const topLevel = multiClipboard.nodes.filter(n => !n.parent || !clipboardIds.has(n.parent));
+        const offsetBase = topLevel.length > 0 ? topLevel : multiClipboard.nodes;
+        const minX = Math.min(...offsetBase.map(n => n.position?.x ?? 0));
+        const minY = Math.min(...offsetBase.map(n => n.position?.y ?? 0));
         const offsetX = position.x - minX;
         const offsetY = position.y - minY;
 
         saveToHistory();
 
         for (const n of multiClipboard.nodes) {
-          const origId = n.id;
           const newId = generateId();
-          idMap.set(origId, newId);
+          idMap.set(n.id, newId);
+        }
+        for (const n of multiClipboard.nodes) {
+          const mappedParent = n.parent ? idMap.get(n.parent) : undefined;
+          // Shift-register pairs get a fresh shared pairId; a lone SR
+          // gets its own so it can never collide with the original.
+          let params = { ...n.params };
+          if (n.params?.pairId) {
+            if (!pairMap.has(n.params.pairId)) pairMap.set(n.params.pairId, generateId());
+            params = { ...params, pairId: pairMap.get(n.params.pairId) };
+          }
           newNodes.push({
             ...n,
-            id: newId,
-            position: {
-              x: (n.position?.x ?? 0) + offsetX,
-              y: (n.position?.y ?? 0) + offsetY,
-            },
+            id: idMap.get(n.id)!,
+            inputs: [...n.inputs],
+            outputs: [...n.outputs],
+            params,
+            // Remap ownership through the id map. A parent that wasn't
+            // copied (e.g. pasting into another VI) would dangle, so
+            // the node becomes top-level and loses its case branch.
+            parent: mappedParent,
+            caseId: mappedParent ? n.caseId : undefined,
+            position: mappedParent
+              ? { ...(n.position ?? { x: 0, y: 0 }) }
+              : {
+                  x: (n.position?.x ?? 0) + offsetX,
+                  y: (n.position?.y ?? 0) + offsetY,
+                },
           });
         }
 
