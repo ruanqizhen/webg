@@ -1,10 +1,11 @@
-import { useState, useRef, useImperativeHandle, forwardRef } from 'react';
+import { useState, useRef, useEffect, useImperativeHandle, forwardRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useGraphStore } from '../../store/useGraphStore';
 import { useUIStore } from '../../store/useUIStore';
 import { useRuntimeStore } from '../../store/useRuntimeStore';
 import type { UIControl } from '../../types/graph';
-import { generateId } from '../../lib/utils';
+import { generateId, generateUniqueLabel } from '../../lib/utils';
+import { getControlPortType, parseClampedNumber } from '../../lib/controlDefaults';
 import { findNonOverlappingPosition, nodesToRects, controlsToRects } from '../../lib/layout';
 
 // ── Data-type tint mapping — subtle 5-8% background, 60% accent dot, 15% border ──
@@ -67,7 +68,7 @@ function Gauge({ value, min, max, color }: { value: number; min: number; max: nu
   );
 }
 
-function Knob({ value, min, max, onChange, disabled }: { value: number; min: number; max: number; onChange?: (v: number) => void; disabled?: boolean }) {
+function Knob({ value, min, max, onChange, disabled, onDragStart, onDragEnd }: { value: number; min: number; max: number; onChange?: (v: number) => void; disabled?: boolean; onDragStart?: () => void; onDragEnd?: () => void }) {
   const rawRange = max - min;
   const range = rawRange === 0 ? 1 : rawRange;
   const percentage = rawRange === 0 ? 0 : Math.min(100, Math.max(0, ((value - min) / range) * 100));
@@ -76,6 +77,7 @@ function Knob({ value, min, max, onChange, disabled }: { value: number; min: num
   const handlePointerDown = (e: React.PointerEvent) => {
     if (disabled || e.button !== 0) return;
     e.stopPropagation();
+    onDragStart?.();
     const startX = e.clientX; const startY = e.clientY; const startVal = value;
     const handlePointerMove = (moveEvent: PointerEvent) => {
         const deltaY = startY - moveEvent.clientY;
@@ -87,9 +89,14 @@ function Knob({ value, min, max, onChange, disabled }: { value: number; min: num
     const handlePointerUp = () => {
         document.removeEventListener('pointermove', handlePointerMove);
         document.removeEventListener('pointerup', handlePointerUp);
+        document.removeEventListener('pointercancel', handlePointerUp);
+        onDragEnd?.();
     };
     document.addEventListener('pointermove', handlePointerMove);
     document.addEventListener('pointerup', handlePointerUp);
+    // Without this, a cancelled touch/gesture leaks the listeners and the
+    // knob keeps tracking later mouse moves.
+    document.addEventListener('pointercancel', handlePointerUp);
   };
 
   return (
@@ -116,10 +123,59 @@ function Tank({ value, min, max, color }: { value: number; min: number; max: num
   );
 }
 
+/** Numeric text field with local text state while editing. Binding the
+ *  input directly to the numeric value made "1.5" type as 15 ("1." parsed
+ *  back to 1), "-" become NaN, and clearing snap to 0. Commits on blur /
+ *  Enter, clamped to min/max; empty or invalid text reverts. */
+function NumberInputField({ displayVal, min, max, disabled, onCommit, onSelect }: {
+  displayVal: any;
+  min?: number;
+  max?: number;
+  disabled?: boolean;
+  onCommit: (value: number) => void;
+  onSelect: () => void;
+}) {
+  const [text, setText] = useState<string | null>(null); // null = not editing
+  const skipCommitRef = useRef(false);
+  const shown = text ?? (displayVal ?? '');
+  const commit = () => {
+    if (skipCommitRef.current) { skipCommitRef.current = false; setText(null); return; }
+    if (text === null) return;
+    const parsed = parseClampedNumber(text, min, max);
+    setText(null);
+    if (parsed !== null && parsed !== displayVal) onCommit(parsed);
+  };
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={shown}
+      disabled={disabled}
+      className="bg-transparent text-center font-mono text-sm font-medium text-foreground w-full h-7 focus:outline-none"
+      onChange={(e) => setText(e.target.value)}
+      onFocus={() => { onSelect(); setText(String(displayVal ?? '')); }}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+        if (e.key === 'Escape') { skipCommitRef.current = true; (e.target as HTMLInputElement).blur(); }
+      }}
+      onPointerDown={(e) => { e.stopPropagation(); onSelect(); }}
+    />
+  );
+}
+
 interface InnerControlRenderProps {
   control: UIControl;
   displayVal: any;
   handleChange: (e: React.ChangeEvent<HTMLInputElement> | { target: { value: string } }) => void;
+  /** Commit a typed number (single history entry, handled by parent). */
+  commitNumber: (value: number) => void;
+  /** Select this control (inner inputs stopPropagation, so the parent
+   *  item never sees the pointerdown that would select it). */
+  onSelect: () => void;
+  /** Ends the current value-edit session (pointerup / blur). The single
+   *  history entry is pushed lazily on the session's first change. */
+  endValueEdit: () => void;
   width: number;
   height: number;
   colorOn: string;
@@ -130,20 +186,27 @@ interface InnerControlRenderProps {
   isIndicatorDir: boolean;
 }
 
-function InnerControlRender({ control, displayVal, handleChange, width, height, colorOn, colorOff, min, max, step, isIndicatorDir }: InnerControlRenderProps) {
+function InnerControlRender({ control, displayVal, handleChange, commitNumber, onSelect, endValueEdit, width, height, colorOn, colorOff, min, max, step, isIndicatorDir }: InnerControlRenderProps) {
   const tint = getControlTint(control.type);
+  // Shared wiring for range-style value inputs (slider / gauge / tank).
+  const rangeHandlers = {
+    onPointerDown: (e: React.PointerEvent) => { e.stopPropagation(); onSelect(); },
+    onPointerUp: endValueEdit,
+    onPointerCancel: endValueEdit,
+    onBlur: endValueEdit,
+  };
   return (
     <>
       {control.type === 'numberInput' && (
           <div className={`flex-1 flex items-center border rounded-md px-1 shadow-sm focus-within:ring-2 focus-within:ring-ring transition-all ${tint.bg} ${tint.border} bg-card`}>
-           <input type="number" value={displayVal ?? ''} onChange={handleChange} min={min} max={max} step={step} className="bg-transparent text-center font-mono text-sm font-medium text-foreground w-full h-7 focus:outline-none" disabled={isIndicatorDir} onPointerDown={e => e.stopPropagation()} />
+           <NumberInputField displayVal={displayVal} min={min} max={max} disabled={isIndicatorDir} onCommit={commitNumber} onSelect={onSelect} />
          </div>
       )}
 
       {(control.type === 'button' || control.type === 'switch') && (
           <div className="w-full h-full flex items-center justify-center">
-            <label className="relative inline-flex items-center cursor-pointer select-none" onPointerDown={e => e.stopPropagation()}>
-              <input type="checkbox" checked={!!displayVal} onChange={handleChange} disabled={isIndicatorDir} className="sr-only" />
+            <label className="relative inline-flex items-center cursor-pointer select-none" onPointerDown={e => { e.stopPropagation(); onSelect(); }} onPointerUp={endValueEdit} onPointerCancel={endValueEdit}>
+              <input type="checkbox" checked={!!displayVal} onChange={handleChange} disabled={isIndicatorDir} className="sr-only" onBlur={endValueEdit} />
               <div className={`w-12 h-6 rounded-full border shadow-inner transition-colors relative ${displayVal ? 'bg-primary border-primary' : `${tint.bg} ${tint.border}`}`}>
                  <div className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-card border border-border shadow-sm transition-transform duration-200 ${displayVal ? 'translate-x-6' : 'translate-x-0'}`} />
               </div>
@@ -166,7 +229,7 @@ function InnerControlRender({ control, displayVal, handleChange, width, height, 
             <div className={`relative w-8 h-8 rounded-full border shadow-sm flex items-center justify-center p-1 ${tint.bg} ${tint.border}`}>
                <div className="w-full h-full rounded-full transition-all duration-300" style={{ background: displayVal ? colorOn : colorOff, boxShadow: displayVal ? `0 0 10px ${colorOn}80` : 'none' }} />
             </div>
-            {!isIndicatorDir && <input type="checkbox" checked={!!displayVal} onChange={handleChange} onPointerDown={e => e.stopPropagation()} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10 m-0" />}
+            {!isIndicatorDir && <input type="checkbox" checked={!!displayVal} onChange={handleChange} onPointerDown={e => { e.stopPropagation(); onSelect(); }} onPointerUp={endValueEdit} onPointerCancel={endValueEdit} onBlur={endValueEdit} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10 m-0" />}
          </div>
       )}
 
@@ -175,13 +238,13 @@ function InnerControlRender({ control, displayVal, handleChange, width, height, 
           <div style={{ transform: `scale(${Math.max(0.3, Math.min((width - 16) / 132, (height - 20) / 72))})`, transformOrigin: 'center center' }}>
              <Gauge value={Number(displayVal) || 0} min={min ?? 0} max={max ?? 100} color={colorOn} />
           </div>
-          {!isIndicatorDir && <input type="range" min={min ?? 0} max={max ?? 100} step={step ?? 1} value={displayVal as number} onChange={handleChange} onPointerDown={e => e.stopPropagation()} className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize z-10" />}
+          {!isIndicatorDir && <input type="range" min={min ?? 0} max={max ?? 100} step={step ?? 1} value={displayVal as number} onChange={handleChange} {...rangeHandlers} className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize z-10" />}
         </div>
       )}
 
       {control.type === 'slider' && (
          <div className="w-full flex-1 flex flex-col justify-center gap-1.5 px-1">
-             <input type="range" min={min ?? 0} max={max ?? 100} step={step ?? 1} value={displayVal ?? 0} onChange={handleChange} disabled={isIndicatorDir} className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-primary" style={{ accentColor: tint.token } as any} onPointerDown={e => e.stopPropagation()} />
+             <input type="range" min={min ?? 0} max={max ?? 100} step={step ?? 1} value={displayVal ?? 0} onChange={handleChange} disabled={isIndicatorDir} className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-primary" style={{ accentColor: tint.token } as any} {...rangeHandlers} />
              <div className="flex justify-between items-center text-[10px] text-muted-foreground font-mono">
                  <span>{min ?? 0}</span><span className={`font-medium text-foreground px-1 rounded ${tint.bgStrong}`}>{Number(displayVal ?? 0).toFixed(1)}</span><span>{max ?? 100}</span>
              </div>
@@ -191,7 +254,7 @@ function InnerControlRender({ control, displayVal, handleChange, width, height, 
       {control.type === 'knob' && (
          <div className="w-full h-full flex flex-col justify-center items-center flex-1 py-1">
              <div style={{ transform: `scale(${Math.max(0.3, Math.min((width - 16) / 64, (height - 32) / 64))})`, transformOrigin: 'center center' }}>
-                 <Knob value={displayVal as number} min={min ?? 0} max={max ?? 100} onChange={(v) => handleChange({ target: { value: String(v) } } as any)} disabled={isIndicatorDir} />
+                 <Knob value={displayVal as number} min={min ?? 0} max={max ?? 100} onChange={(v) => handleChange({ target: { value: String(v) } } as any)} disabled={isIndicatorDir} onDragStart={onSelect} onDragEnd={endValueEdit} />
              </div>
          </div>
       )}
@@ -199,7 +262,7 @@ function InnerControlRender({ control, displayVal, handleChange, width, height, 
       {control.type === 'tank' && (
          <div className="w-full h-full flex items-center justify-center flex-1 py-1">
              <Tank value={Number(displayVal) || 0} min={min ?? 0} max={max ?? 100} color={colorOn} />
-             {!isIndicatorDir && <input type="range" min={min ?? 0} max={max ?? 100} step={step ?? 1} value={displayVal as number} onChange={handleChange} onPointerDown={e => e.stopPropagation()} style={{ writingMode: 'vertical-lr', direction: 'rtl' } as any} className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize z-10" />}
+             {!isIndicatorDir && <input type="range" min={min ?? 0} max={max ?? 100} step={step ?? 1} value={displayVal as number} onChange={handleChange} {...rangeHandlers} style={{ writingMode: 'vertical-lr', direction: 'rtl' } as any} className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize z-10" />}
          </div>
       )}
     </>
@@ -215,8 +278,14 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
   const [resizeMode, setResizeMode] = useState<string | null>(null);
   const [showMenu, setShowMenu] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
-  const dragMetaRef = useRef<{ pointerId: number | null; element: EventTarget | null; clientX: number; clientY: number; origX: number; origY: number; origW: number; origH: number; }>({ pointerId: null, element: null, clientX: 0, clientY: 0, origX: 0, origY: 0, origW: 0, origH: 0 });
+  const dragMetaRef = useRef<{ pointerId: number | null; element: EventTarget | null; clientX: number; clientY: number; origX: number; origY: number; origW: number; origH: number; historyPushed: boolean; }>({ pointerId: null, element: null, clientX: 0, clientY: 0, origX: 0, origY: 0, origW: 0, origH: 0, historyPushed: false });
   const originalPosRef = useRef<{ x: number; y: number } | null>(null);
+  // One history entry per value-edit session (drag or keyboard run), not
+  // per tick: pushed lazily on the session's first change (so mere focus
+  // or selection clicks don't clear the redo stack), cleared on
+  // pointerup/blur by endValueEdit.
+  const valueEditRef = useRef(false);
+  const endValueEdit = () => { valueEditRef.current = false; };
 
   const handleContextMenu = (e: React.MouseEvent) => {
     // Keep native menu on inputs
@@ -225,9 +294,20 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
     e.preventDefault();
     e.stopPropagation();
     setSelectedControlId(control.id);
-    setMenuPos({ x: e.clientX, y: e.clientY });
+    // Clamp inside the viewport (menu is ~160px wide, ~150px tall)
+    setMenuPos({
+      x: Math.max(0, Math.min(e.clientX, window.innerWidth - 176)),
+      y: Math.max(0, Math.min(e.clientY, window.innerHeight - 166)),
+    });
     setShowMenu(true);
   };
+
+  useEffect(() => {
+    if (!showMenu) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setShowMenu(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showMenu]);
 
   const handleDelete = (e?: React.MouseEvent) => {
     e?.preventDefault();
@@ -262,10 +342,16 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
     const freeCtrlPos = findNonOverlappingPosition(desiredCtrl, existingControlRects, { w: control.width || 120, h: control.height || 60 });
     const rootNodes = store.nodes.filter((n: any) => !n.parent);
     const rootRects = nodesToRects(rootNodes.map((n: any) => ({ position: n.position, width: n.width || 120, height: n.height || 60 })));
-    const desiredTerm = { x: (termNode.position?.x ?? 0) + 20, y: (termNode.position?.y ?? 0) + 20 };
+    // The copy always lands at root level: if the original terminal lives
+    // inside a structure its position is parent-relative, so don't reuse
+    // it as a root coordinate (and don't keep parent/caseId either).
+    const desiredTerm = termNode.parent
+      ? { x: 80, y: 80 }
+      : { x: (termNode.position?.x ?? 0) + 20, y: (termNode.position?.y ?? 0) + 20 };
     const freeTermPos = findNonOverlappingPosition(desiredTerm, rootRects, { w: 64, h: 36 });
-    const newTerm = { ...termNode, id: newTermId, position: freeTermPos };
-    const newCtrl = { ...control, id: newCtrlId, bindingNodeId: newTermId, x: freeCtrlPos.x, y: freeCtrlPos.y };
+    const newTerm = { ...termNode, id: newTermId, position: freeTermPos, parent: undefined, caseId: undefined };
+    const uniqueLabel = generateUniqueLabel(control.label, store.uiControls.map(c => c.label));
+    const newCtrl = { ...control, id: newCtrlId, bindingNodeId: newTermId, label: uniqueLabel, x: freeCtrlPos.x, y: freeCtrlPos.y };
     store.addUIControl(newCtrl, newTerm as any);
     useUIStore.getState().setSelectedControlId(newCtrlId);
   };
@@ -273,7 +359,9 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button === 2) return; // right-click should not start drag
     setSelectedControlId(control.id);
-    pushHistory();
+    // No history push here: a mere selection click must not clear the
+    // redo stack. The entry is pushed on the first actual movement.
+    dragMetaRef.current.historyPushed = false;
     setIsDragging(true);
     setResizeMode(null);
     dragMetaRef.current.pointerId = e.pointerId;
@@ -290,7 +378,7 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
     if ((e as any).button === 2) return;
     e.stopPropagation();
     setSelectedControlId(control.id);
-    pushHistory();
+    dragMetaRef.current.historyPushed = false;
     setIsDragging(true);
     setResizeMode(mode);
     dragMetaRef.current.pointerId = e.pointerId;
@@ -306,6 +394,10 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
     if (!isDragging) return;
     const dx = e.clientX - dragMetaRef.current.clientX;
     const dy = e.clientY - dragMetaRef.current.clientY;
+    if (!dragMetaRef.current.historyPushed && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) {
+      dragMetaRef.current.historyPushed = true;
+      pushHistory();
+    }
     if (!resizeMode) {
       const totalDx = e.clientX - dragMetaRef.current.clientX;
       const totalDy = e.clientY - dragMetaRef.current.clientY;
@@ -342,15 +434,24 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
             }
         }
         if (overlappingArray) {
-            const getPortType = (type: string) => { if (type === 'button' || type === 'switch' || type === 'indicatorLight') return 'boolean'; if (type === 'textLabel') return 'string'; return 'number'; };
-            const portType = getPortType(control.type);
-            updateUIControl(overlappingArray.id, { elementDef: { ...control, id: undefined }, width: Math.max(overlappingArray.width || 120, 46 + myW), height: Math.max(overlappingArray.height || 60, myH) });
+            const portType = getControlPortType(control.type, control.numberType);
+            // Seed the array with the dragged control's current value —
+            // merging used to silently drop it. If the element type is
+            // changing, old elements are type-inconsistent, so start fresh.
+            const sameElementType = overlappingArray.elementDef?.type === control.type;
+            const arr = sameElementType && Array.isArray(overlappingArray.defaultValue)
+              ? [...overlappingArray.defaultValue]
+              : [];
+            arr[0] = control.defaultValue;
+            // The move already pushed one history entry; removeNode below
+            // pushes its own (store API has no skip), so skip here.
+            updateUIControl(overlappingArray.id, { elementDef: { ...control, id: undefined }, defaultValue: arr, width: Math.max(overlappingArray.width || 120, 46 + myW), height: Math.max(overlappingArray.height || 60, myH) }, true);
             const currentTerminal = allNodes.find(n => n.id === overlappingArray!.bindingNodeId);
             if (currentTerminal) {
                 const isIndicator = overlappingArray!.direction === 'indicator';
                 const newInputs = isIndicator ? currentTerminal.inputs.map(p => ({ ...p, type: `${portType}[]` })) : currentTerminal.inputs;
                 const newOutputs = !isIndicator ? currentTerminal.outputs.map(p => ({ ...p, type: `${portType}[]` })) : currentTerminal.outputs;
-                useGraphStore.getState().updateNode(currentTerminal.id, { inputs: newInputs, outputs: newOutputs });
+                useGraphStore.getState().updateNode(currentTerminal.id, { inputs: newInputs, outputs: newOutputs, params: { ...currentTerminal.params, value: arr } }, true);
             }
             useGraphStore.getState().removeNode(control.bindingNodeId);
         } else if (hasOverlap) {
@@ -370,21 +471,39 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
      displayVal = (isIndicatorDir && inputVal !== undefined) ? inputVal : control.defaultValue;
   }
 
+  // Write a value to both the control (panel display) and its terminal
+  // (what the engine reads) as one undoable unit. Session writes push a
+  // single history entry on the first change; per-tick writes after that
+  // skip history so a drag can't flood the 50-entry undo stack or split
+  // panel/terminal across two entries.
+  const writeValue = (newVal: any, singleEntry = false) => {
+    if (!singleEntry && !valueEditRef.current) {
+      valueEditRef.current = true;
+      pushHistory();
+    }
+    const skipHistory = !singleEntry;
+    if (isArray) {
+       const arr = Array.isArray(control.defaultValue) ? [...control.defaultValue] : [];
+       arr[arrayIndex] = newVal;
+       updateUIControl(control.id, { defaultValue: arr }, skipHistory);
+       updateNode(terminalId, { params: { value: arr } }, true);
+    } else {
+       updateUIControl(control.id, { defaultValue: newVal }, skipHistory);
+       updateNode(terminalId, { params: { value: newVal } }, true);
+    }
+  };
+
   const handleChange = (e: any) => {
     let newVal = e.target.value;
     const targetType = isArray ? control.elementDef?.type : control.type;
     if (['numberInput', 'slider', 'knob', 'gauge', 'tank'].includes(targetType)) newVal = Number(newVal);
     if (['button', 'switch', 'indicatorLight'].includes(targetType)) newVal = e.target.checked;
-    if (isArray) {
-       const arr = Array.isArray(control.defaultValue) ? [...control.defaultValue] : [];
-       arr[arrayIndex] = newVal;
-       updateUIControl(control.id, { defaultValue: arr });
-       updateNode(terminalId, { params: { value: arr } });
-    } else {
-       updateUIControl(control.id, { defaultValue: newVal });
-       updateNode(terminalId, { params: { value: newVal } });
-    }
+    writeValue(newVal);
   };
+
+  // Typed number commit: one write, so the first update pushes the single
+  // history entry (snapshot is pre-edit for both control and terminal).
+  const commitNumber = (value: number) => writeValue(value, true);
 
   const width = control.width || 120;
   const height = control.height || 48;
@@ -406,14 +525,14 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
       {control.type === 'array' ? (
         <div className={`flex-1 flex flex-row overflow-hidden border ${tint.border} ${tint.bgStrong} bg-card rounded-md shadow-sm ml-0.5`}>
            <div className={`w-9 flex flex-col border-r ${tint.border} bg-muted/30 shrink-0`}>
-               <button onPointerDown={(e) => { if ((e as any).button !== 0) return; e.stopPropagation(); setArrayIndex(a => Math.min(99, a + 1)); }} className="h-1/2 flex items-center justify-center hover:bg-accent text-[10px] border-b border-border">▲</button>
+               <button onPointerDown={(e) => { if ((e as any).button !== 0) return; e.stopPropagation(); setSelectedControlId(control.id); setArrayIndex(a => Math.min(99, a + 1)); }} className="h-1/2 flex items-center justify-center hover:bg-accent text-[10px] border-b border-border">▲</button>
                <div className="flex-1 flex items-center justify-center font-mono text-[11px] font-medium">{arrayIndex}</div>
-               <button onPointerDown={(e) => { if ((e as any).button !== 0) return; e.stopPropagation(); setArrayIndex(a => Math.max(0, a - 1)); }} className="h-1/2 flex items-center justify-center hover:bg-accent text-[10px] border-t border-border">▼</button>
+               <button onPointerDown={(e) => { if ((e as any).button !== 0) return; e.stopPropagation(); setSelectedControlId(control.id); setArrayIndex(a => Math.max(0, a - 1)); }} className="h-1/2 flex items-center justify-center hover:bg-accent text-[10px] border-t border-border">▼</button>
            </div>
            <div className="flex-1 overflow-hidden relative">
                {control.elementDef ? (
                  <div className="absolute inset-1 flex items-center justify-center">
-                   <InnerControlRender control={{...control.elementDef, id: `${control.id}_inner`}} displayVal={displayVal} handleChange={handleChange} width={width-40} height={height} colorOn={control.elementDef.colorOn || '#2E7D32'} colorOff={control.elementDef.colorOff || 'hsl(var(--muted))'} min={control.elementDef.min} max={control.elementDef.max} step={control.elementDef.step} isIndicatorDir={isIndicatorDir} />
+                   <InnerControlRender control={{...control.elementDef, id: `${control.id}_inner`}} displayVal={displayVal} handleChange={handleChange} commitNumber={commitNumber} onSelect={() => setSelectedControlId(control.id)} endValueEdit={endValueEdit} width={width-40} height={height} colorOn={control.elementDef.colorOn || '#2E7D32'} colorOff={control.elementDef.colorOff || 'hsl(var(--muted))'} min={control.elementDef.min} max={control.elementDef.max} step={control.elementDef.step} isIndicatorDir={isIndicatorDir} />
                  </div>
                ) : (
                  <div className="w-full h-full flex items-center justify-center"><span className="text-[10px] text-muted-foreground border border-dashed border-border rounded px-2 py-1 bg-muted/30">Drop Element</span></div>
@@ -421,7 +540,7 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
            </div>
         </div>
       ) : (
-        <InnerControlRender control={control} displayVal={displayVal} handleChange={handleChange} width={width} height={height} colorOn={colorOn} colorOff={colorOff} min={min} max={max} step={step} isIndicatorDir={isIndicatorDir} />
+        <InnerControlRender control={control} displayVal={displayVal} handleChange={handleChange} commitNumber={commitNumber} onSelect={() => setSelectedControlId(control.id)} endValueEdit={endValueEdit} width={width} height={height} colorOn={colorOn} colorOff={colorOff} min={min} max={max} step={step} isIndicatorDir={isIndicatorDir} />
       )}
 
       {isSelected && (
@@ -456,10 +575,22 @@ function ControlItem({ control, transform }: { control: UIControl; transform: { 
   );
 }
 
+// Pan/zoom survives UI↔Logic switches: the panel unmounts in Logic view,
+// so plain component state reset the view on every switch. Module-level
+// is enough (not persisted to storage, shared across VI tabs).
+let persistedTransform = { x: 0, y: 0, scale: 1 };
+
 export const FrontPanel = forwardRef<{ screenToPanelPosition: (screenX: number, screenY: number) => { x: number; y: number } }, { containerRef?: React.RefObject<HTMLDivElement | null> }>(({ containerRef }, ref) => {
   const { uiControls } = useGraphStore();
   const { setSelectedControlId } = useUIStore();
-  const [transform, setTransform] = useState({ x: 0, y: 0, scale: 1 });
+  const [transform, setTransformState] = useState(persistedTransform);
+  const setTransform = (t: { x: number; y: number; scale: number } | ((prev: { x: number; y: number; scale: number }) => { x: number; y: number; scale: number })) => {
+    setTransformState(prev => {
+      const next = typeof t === 'function' ? t(prev) : t;
+      persistedTransform = next;
+      return next;
+    });
+  };
   const [isPanning, setIsPanning] = useState(false);
   const internalRef = useRef<HTMLDivElement>(null);
   const panRef = useRef<{ clientX: number; clientY: number; tx: number; ty: number } | null>(null);

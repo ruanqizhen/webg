@@ -8,10 +8,18 @@ import { BadgeDot } from '../ui/badge-dot';
 export function OutputConsole() {
   const { logs, isVisible, clearLogs, setVisible } = useLogStore();
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Follow new logs only while the user is already near the bottom, so
+  // scrolling up to read history isn't yanked back down. Keyed on the
+  // latest log's identity: at the 1000-entry cap logs.length stops
+  // changing, which used to freeze autoscroll entirely.
+  const nearBottomRef = useRef(true);
+  const latestLogId = logs.length > 0 ? logs[logs.length - 1].id : null;
 
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [logs.length]);
+    if (isVisible && nearBottomRef.current && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [latestLogId, isVisible]);
 
   if (!isVisible) return null;
 
@@ -28,7 +36,10 @@ export function OutputConsole() {
         </span>
       </PanelHeader>
 
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-2 py-1.5 font-mono text-[12px] leading-6 bg-card/50">
+      <div ref={scrollRef} onScroll={(e) => {
+        const el = e.currentTarget;
+        nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      }} className="flex-1 overflow-y-auto px-2 py-1.5 font-mono text-[12px] leading-6 bg-card/50">
         {logs.length === 0 ? (
           <div className="text-muted-foreground text-xs text-center py-8">Run the graph to see output here. Connect nodes to <span className="font-semibold text-foreground">Console Log</span> or <span className="font-semibold text-foreground">Display</span>.</div>
         ) : (
