@@ -401,3 +401,339 @@ describe('While 循环至少执行一次（LabVIEW 语义）', () => {
     expect(portValues['disp_value']).toBe(1);
   });
 });
+
+describe('undefined 传播（不保留上一轮旧值）', () => {
+  it('For N=3 索引 [10] 越界元素收集为类型默认值 0，而不是重复 10', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: 3 }),
+        node('arr', 'source.array', { value: [10] }),
+        node('loop', 'structure.forLoop'),
+        node('idx', 'array.index', {}, 'loop'),
+        node('outT', 'io.tunnel', { indexing: true }, 'loop'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'cN', 'value', 'loop', 'N'),
+        edge('e2', 'arr', 'value', 'idx', 'array'),
+        edge('e3', 'loop', 'i', 'idx', 'index'),
+        edge('e4', 'idx', 'element', 'outT', 'input'),
+        edge('e5', 'outT', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toEqual([10, 0, 0]);
+  });
+
+  it('undefined 清除下游端口：Add 的 B 越界后按默认值 0 算，而不是沿用上一轮', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: 2 }),
+        node('c100', 'source.number', { value: 100 }),
+        node('arr', 'source.array', { value: [10] }),
+        node('loop', 'structure.forLoop'),
+        node('idx', 'array.index', {}, 'loop'),
+        node('add', 'math.add', {}, 'loop'),
+        node('outT', 'io.tunnel', { indexing: true }, 'loop'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'cN', 'value', 'loop', 'N'),
+        edge('e2', 'arr', 'value', 'idx', 'array'),
+        edge('e3', 'loop', 'i', 'idx', 'index'),
+        edge('e4', 'c100', 'value', 'add', 'A'),
+        edge('e5', 'idx', 'element', 'add', 'B'),
+        edge('e6', 'add', 'result', 'outT', 'input'),
+        edge('e7', 'outT', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toEqual([110, 100]);
+  });
+});
+
+describe('shift register N=0 透传与隧道残值清除', () => {
+  it('For N=0 时 SR 初值 42 原样透传到右端', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: 0 }),
+        node('c42', 'source.number', { value: 42 }),
+        node('loop', 'structure.forLoop'),
+        node('srL', 'io.shiftRegister', { side: 'left', pairId: 'p1' }, 'loop'),
+        node('srR', 'io.shiftRegister', { side: 'right', pairId: 'p1' }, 'loop'),
+        node('add', 'math.add', {}, 'loop'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'cN', 'value', 'loop', 'N'),
+        edge('e2', 'c42', 'value', 'srL', 'input'),
+        edge('e3', 'srL', 'output', 'add', 'A'),
+        edge('e4', 'loop', 'i', 'add', 'B'),
+        edge('e5', 'add', 'result', 'srR', 'input'),
+        edge('e6', 'srR', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toBe(42);
+  });
+
+  it('内层循环第二轮 0 次迭代时，非索引输出隧道取默认值而不是外层上一轮残值', async () => {
+    const g: Graph = {
+      nodes: [
+        node('arr', 'source.array', { value: [1, 0] }),
+        node('outer', 'structure.forLoop'),
+        node('inT', 'io.tunnel', { indexing: true }, 'outer'),
+        node('inner', 'structure.forLoop', {}, 'outer'),
+        node('c10', 'source.number', { value: 10 }, 'inner'),
+        node('innerOutT', 'io.tunnel', { indexing: false }, 'inner'),
+        node('outerOutT', 'io.tunnel', { indexing: true }, 'outer'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'arr', 'value', 'inT', 'input'),
+        edge('e2', 'inT', 'output', 'inner', 'N'),
+        edge('e3', 'c10', 'value', 'innerOutT', 'input'),
+        edge('e4', 'innerOutT', 'output', 'outerOutT', 'input'),
+        edge('e5', 'outerOutT', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toEqual([10, 0]);
+  });
+
+  it('未初始化字符串 SR 第一轮是空字符串而不是数字 0', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: 1 }),
+        node('loop', 'structure.forLoop'),
+        node('srL', 'io.shiftRegister', { side: 'left', pairId: 'p1' }, 'loop'),
+        node('srR', 'io.shiftRegister', { side: 'right', pairId: 'p1' }, 'loop'),
+        node('bang', 'source.string', { value: '!' }, 'loop'),
+        node('cat', 'string.concat', {}, 'loop'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'cN', 'value', 'loop', 'N'),
+        edge('e2', 'srL', 'output', 'cat', 'A'),
+        edge('e3', 'bang', 'value', 'cat', 'B'),
+        edge('e4', 'cat', 'result', 'srR', 'input'),
+        edge('e5', 'srR', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toBe('!');
+  });
+});
+
+describe('Case 输出隧道来自嵌套结构', () => {
+  function nestedCaseGraph(selectorValue: boolean): Graph {
+    return {
+      nodes: [
+        node('sel', 'source.boolean', { value: selectorValue }),
+        node('cN', 'source.number', { value: 1 }),
+        node('cs', 'structure.case', { mode: 'boolean' }),
+        node('forLoop', 'structure.forLoop', {}, 'cs', 'true'),
+        node('c5', 'source.number', { value: 5 }, 'forLoop'),
+        node('forOutT', 'io.tunnel', { indexing: false }, 'forLoop'),
+        node('nF', 'source.number', { value: 2 }, 'cs', 'false'),
+        node('caseTun', 'io.tunnel', {}, 'cs'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'sel', 'value', 'cs', 'selector'),
+        edge('e2', 'cN', 'value', 'forLoop', 'N'),
+        edge('e3', 'c5', 'value', 'forOutT', 'input'),
+        edge('e4', 'forOutT', 'output', 'caseTun', 'input'),
+        edge('e5', 'nF', 'value', 'caseTun', 'input'),
+        edge('e6', 'caseTun', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+  }
+
+  it('true 分支内嵌套 For 输出 5 经 Case 隧道传出，不被默认值覆盖', async () => {
+    const { portValues } = await run(nestedCaseGraph(true));
+    expect(portValues['disp_value']).toBe(5);
+  });
+
+  it('false 分支照常输出 2', async () => {
+    const { portValues } = await run(nestedCaseGraph(false));
+    expect(portValues['disp_value']).toBe(2);
+  });
+});
+
+describe('While 索引输入隧道', () => {
+  it('indexing=true 时逐轮喂数组元素（不自动定次数）', async () => {
+    const g: Graph = {
+      nodes: [
+        node('arr', 'source.array', { value: [7, 8, 9] }),
+        node('c1', 'source.number', { value: 1 }),
+        node('w', 'structure.whileLoop', { conditionMode: 'stopIfTrue', maxIterations: 100 }),
+        node('inT', 'io.tunnel', { indexing: true }, 'w'),
+        node('outT', 'io.tunnel', { indexing: true }, 'w'),
+        node('gt', 'logic.greater', {}, 'w'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'arr', 'value', 'inT', 'input'),
+        edge('e2', 'inT', 'output', 'outT', 'input'),
+        edge('e3', 'w', 'i', 'gt', 'A'),
+        edge('e4', 'c1', 'value', 'gt', 'B'),
+        edge('e5', 'gt', 'result', 'w', 'stop'),
+        edge('e6', 'outT', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toEqual([7, 8, 9]);
+  });
+});
+
+describe('For N 非有限值报错', () => {
+  it('N=NaN 抛错而不是静默按数组长度跑', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: 'abc' }),
+        node('arr', 'source.array', { value: [5, 6, 7] }),
+        node('loop', 'structure.forLoop'),
+        node('inT', 'io.tunnel', { indexing: true }, 'loop'),
+        node('outT', 'io.tunnel', { indexing: true }, 'loop'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'cN', 'value', 'loop', 'N'),
+        edge('e2', 'arr', 'value', 'inT', 'input'),
+        edge('e3', 'inT', 'output', 'outT', 'input'),
+        edge('e4', 'outT', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    await expect(run(g)).rejects.toThrow(/finite/);
+  });
+
+  it('N=Infinity 抛错', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: Infinity }),
+        node('loop', 'structure.forLoop'),
+      ],
+      edges: [edge('e1', 'cN', 'value', 'loop', 'N')],
+      uiControls: [],
+    };
+    await expect(run(g)).rejects.toThrow(/finite/);
+  });
+});
+
+describe('畸形图安全', () => {
+  it('自环边被检出为环', () => {
+    const g: Graph = {
+      nodes: [node('a', 'math.add')],
+      edges: [edge('e1', 'a', 'result', 'a', 'A')],
+      uiControls: [],
+    };
+    expect(makeEngine(g).engine.detectCycles()).toBe(true);
+  });
+
+  it('超长链环检测不爆栈', () => {
+    const nodes: NodeInstance[] = [];
+    const edges: Edge[] = [];
+    const LEN = 20000;
+    for (let i = 0; i < LEN; i++) nodes.push(node(`n${i}`, 'math.add'));
+    for (let i = 0; i < LEN - 1; i++) edges.push(edge(`e${i}`, `n${i}`, 'result', `n${i + 1}`, 'A'));
+    const g: Graph = { nodes, edges, uiControls: [] };
+    expect(makeEngine(g).engine.detectCycles()).toBe(false);
+  });
+
+  it('parent 成环不挂死执行', async () => {
+    const g: Graph = {
+      nodes: [
+        node('a', 'math.add', {}, 'b'),
+        node('b', 'math.add', {}, 'a'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [edge('e1', 'a', 'result', 'disp', 'value')],
+      uiControls: [],
+    };
+    // a/b 的 parent 互相指向，根层只有 disp；关键是 executeAll 能返回而不是死循环
+    const { nodeStates } = await run(g);
+    expect(nodeStates['disp']).toBe('done');
+  });
+});
+
+describe('While 未接条件与 maxIterations 语义', () => {
+  it('continueIfTrue 未接停止条件不会只跑一轮，而是跑到 maxIterations 抛错', async () => {
+    const g: Graph = {
+      nodes: [
+        node('w', 'structure.whileLoop', { conditionMode: 'continueIfTrue', maxIterations: 5 }),
+        node('add', 'math.add', {}, 'w'),
+      ],
+      edges: [],
+      uiControls: [],
+    };
+    await expect(run(g)).rejects.toThrow(/maxIterations/);
+  });
+
+  it('stopIfTrue 未接停止条件同样跑到 maxIterations 抛错', async () => {
+    const g: Graph = {
+      nodes: [
+        node('w', 'structure.whileLoop', { conditionMode: 'stopIfTrue', maxIterations: 5 }),
+        node('add', 'math.add', {}, 'w'),
+      ],
+      edges: [],
+      uiControls: [],
+    };
+    await expect(run(g)).rejects.toThrow(/maxIterations/);
+  });
+
+  it('maxIterations=0 表示不限：靠条件正常停下', async () => {
+    const g: Graph = {
+      nodes: [
+        node('c2', 'source.number', { value: 2 }),
+        node('w', 'structure.whileLoop', { conditionMode: 'continueIfTrue', maxIterations: 0 }),
+        node('lt', 'logic.less', {}, 'w'),
+        node('outT', 'io.tunnel', { indexing: false }, 'w'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'w', 'i', 'lt', 'A'),
+        edge('e2', 'c2', 'value', 'lt', 'B'),
+        edge('e3', 'lt', 'result', 'w', 'stop'),
+        edge('e4', 'w', 'i', 'outT', 'input'),
+        edge('e5', 'outT', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toBe(2);
+  });
+});
+
+describe('隧道分类确定性', () => {
+  it('隧道同时有内外入线时按输出隧道处理（内线赢），与边顺序无关', async () => {
+    const g: Graph = {
+      nodes: [
+        node('cN', 'source.number', { value: 1 }),
+        node('cOut', 'source.number', { value: 99 }),
+        node('loop', 'structure.forLoop'),
+        node('cIn', 'source.number', { value: 5 }, 'loop'),
+        node('tun', 'io.tunnel', { indexing: false }, 'loop'),
+        node('disp', 'sink.display'),
+      ],
+      edges: [
+        edge('e1', 'cN', 'value', 'loop', 'N'),
+        // 外线故意排在前面：旧实现按第一条入线分类会误判为输入隧道
+        edge('e2', 'cOut', 'value', 'tun', 'input'),
+        edge('e3', 'cIn', 'value', 'tun', 'input'),
+        edge('e4', 'tun', 'output', 'disp', 'value'),
+      ],
+      uiControls: [],
+    };
+    const { portValues } = await run(g);
+    expect(portValues['disp_value']).toBe(5);
+  });
+});

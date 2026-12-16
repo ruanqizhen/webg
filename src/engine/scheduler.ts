@@ -97,10 +97,15 @@ export class ExecutionEngine {
     }
   }
 
-  // Find the ancestor of nodeId that sits exactly in the current parentId level
+  // Find the ancestor of nodeId that sits exactly in the current parentId level.
+  // The visited set guards against parent cycles in hand-edited files, which
+  // would otherwise loop forever with no abort check.
   private getAncestorInLevel(nodeId: string, parentId: string | undefined): string | null {
     let curr = this.nodeMap.get(nodeId);
+    const seen = new Set<string>();
     while (curr) {
+      if (seen.has(curr.id)) return null;
+      seen.add(curr.id);
       if (curr.parent === parentId) return curr.id;
       const parentRef = curr.parent;
       if (!parentRef) return null;
@@ -109,6 +114,22 @@ export class ExecutionEngine {
       curr = nextCurr;
     }
     return null;
+  }
+
+  /** Is candidateId inside ancestorId (at any depth)? Cycle-safe. */
+  private isDescendantOf(candidateId: string, ancestorId: string): boolean {
+    let cur = this.nodeMap.get(candidateId);
+    const seen = new Set<string>();
+    while (cur) {
+      if (seen.has(cur.id)) return false;
+      seen.add(cur.id);
+      if (cur.parent === ancestorId) return true;
+      if (!cur.parent) return false;
+      cur = this.nodeMap.get(cur.parent);
+      if (!cur) return false;
+      if (cur.id === ancestorId) return true;
+    }
+    return false;
   }
 
   /** Look up a port's declared type: instance dynamic ports first, then registry def. */
@@ -173,6 +194,31 @@ export class ExecutionEngine {
     return this.defaultForType(this.inferTunnelType(tunnelId));
   }
 
+  /**
+   * Infer a shift register's value type for the uninitialized default.
+   * The left side has no incoming wire by definition, so the type info
+   * lives on the right side's incoming wire and on the consumers of the
+   * left/right outputs — check all of those before giving up.
+   */
+  private inferShiftRegisterType(leftId: string | undefined, rightId: string | undefined): string | undefined {
+    if (rightId) {
+      const t = this.inferTunnelType(rightId);
+      if (t) return t;
+    }
+    if (leftId) {
+      const t = this.inferTunnelType(leftId);
+      if (t) return t;
+    }
+    for (const srId of [leftId, rightId]) {
+      if (!srId) continue;
+      for (const edge of this.edgeByNodePort.get(`${srId}_output`) || []) {
+        const t = this.getPortType(edge.targetNode, edge.targetPort, 'input');
+        if (t && t.toLowerCase() !== 'any') return t;
+      }
+    }
+    return undefined;
+  }
+
   public detectCycles(): boolean {
     // Group nodes by parent (+ caseId for Case structures) and ignore cross-group edges.
     // Tunnel / ShiftRegister nodes are intentionally ignored because they break cycles by design
@@ -201,7 +247,7 @@ export class ExecutionEngine {
     }
 
     for (const [, groupNodes] of groups) {
-      if (groupNodes.length <= 1) continue;
+      // No size shortcut: a single node with a self-loop edge is still a cycle.
       const idSet = new Set(groupNodes.map(n => n.id));
       const deps = new Map<string, string[]>();
       for (const n of groupNodes) deps.set(n.id, []);
@@ -216,24 +262,31 @@ export class ExecutionEngine {
         deps.get(e.sourceNode)?.push(e.targetNode);
       }
 
+      // Iterative DFS (explicit stack) so very long chains cannot overflow
+      // the call stack. recStack = nodes on the current DFS path.
       const visited = new Set<string>();
       const recStack = new Set<string>();
 
-      const dfs = (nodeId: string): boolean => {
-        if (recStack.has(nodeId)) return true;
-        if (visited.has(nodeId)) return false;
-        visited.add(nodeId);
-        recStack.add(nodeId);
-        const children = deps.get(nodeId) || [];
-        for (const c of children) {
-          if (dfs(c)) return true;
-        }
-        recStack.delete(nodeId);
-        return false;
-      };
-
       for (const n of groupNodes) {
-        if (dfs(n.id)) return true;
+        if (visited.has(n.id)) continue;
+        const stack: { id: string; childIndex: number }[] = [{ id: n.id, childIndex: 0 }];
+        visited.add(n.id);
+        recStack.add(n.id);
+        while (stack.length > 0) {
+          const frame = stack[stack.length - 1];
+          const children = deps.get(frame.id) || [];
+          if (frame.childIndex >= children.length) {
+            recStack.delete(frame.id);
+            stack.pop();
+            continue;
+          }
+          const child = children[frame.childIndex++];
+          if (recStack.has(child)) return true;
+          if (visited.has(child)) continue;
+          visited.add(child);
+          recStack.add(child);
+          stack.push({ id: child, childIndex: 0 });
+        }
       }
     }
     return false;
@@ -337,19 +390,12 @@ export class ExecutionEngine {
             // Find all tunnels belonging to this loop
             const childTunnels = this.graph.nodes.filter(n => n.parent === node.id && n.type === 'io.tunnel');
 
-            // Robust classification: input tunnel = incoming edge from outside loop, output = from inside
-            const isDescendantOf = (candidateId: string, ancestorId: string): boolean => {
-              let cur = this.nodeMap.get(candidateId);
-              while (cur) {
-                if (cur.parent === ancestorId) return true;
-                if (!cur.parent) return false;
-                cur = this.nodeMap.get(cur.parent);
-                if (!cur) return false;
-                if (cur.id === ancestorId) return true;
-              }
-              return false;
-            };
-
+            // Classification: input tunnel = incoming edge from outside loop,
+            // output = from inside. A tunnel wired from BOTH sides (only
+            // possible in a hand-edited file; LabVIEW would show a broken
+            // wire) deterministically counts as an output tunnel — the
+            // inside wire wins and the outside value is ignored — rather
+            // than depending on edge order.
             const inputTunnels: typeof childTunnels = [];
             const outputTunnels: typeof childTunnels = [];
             for (const t of childTunnels) {
@@ -368,33 +414,36 @@ export class ExecutionEngine {
                  }
                  continue;
                }
-               const srcId = incoming[0].sourceNode;
-               // If source is inside this loop => output tunnel, else input
-               if (isDescendantOf(srcId, node.id)) {
+               const hasInsideSource = incoming.some(e => this.isDescendantOf(e.sourceNode, node.id));
+               if (hasInsideSource) {
                  outputTunnels.push(t);
                } else {
                  inputTunnels.push(t);
                }
             }
 
-            // Resolve indexed input arrays and determine auto-N (For Loop only — While does not auto from array length)
+            // Resolve indexed input arrays. For loops also derive auto-N from
+            // the shortest indexed array; While loops feed elements per
+            // iteration the same way but never auto-size from array length.
             const indexedInputArrays = new Map<string, any[]>();
             let autoN = -1;
-            if (node.type === 'structure.forLoop') {
-              for (const tunnel of inputTunnels) {
-                 const isIndexing = tunnel.params?.indexing ?? true;
-                 if (!isIndexing) continue;
-                 const val = this.runtime.portValues[`${tunnel.id}_input`];
-                 if (Array.isArray(val)) {
-                    indexedInputArrays.set(tunnel.id, val);
-                    if (autoN < 0 || val.length < autoN) autoN = val.length;
-                 }
-              }
+            for (const tunnel of inputTunnels) {
+               const isIndexing = tunnel.params?.indexing ?? (node.type === 'structure.forLoop' ? true : false);
+               if (!isIndexing) continue;
+               const val = this.runtime.portValues[`${tunnel.id}_input`];
+               if (Array.isArray(val)) {
+                  indexedInputArrays.set(tunnel.id, val);
+                  if (node.type === 'structure.forLoop' && (autoN < 0 || val.length < autoN)) autoN = val.length;
+               }
             }
 
-            // Determine N: explicit value takes priority, else auto from shortest indexed array (For only)
+            // Determine N: explicit value takes priority, else auto from shortest indexed array (For only).
+            // A wired-but-non-finite N (NaN/Infinity) is an error, not a silent auto-N fallback.
             const rawN = inputs.N;
             const parsedN = rawN !== undefined ? Number(rawN) : NaN;
+            if (node.type === 'structure.forLoop' && rawN !== undefined && !isFinite(parsedN)) {
+              throw new Error(`For Loop "${node.id}": N must be a finite number (got ${String(rawN)}).`);
+            }
             const explicitN = isFinite(parsedN) ? Math.trunc(parsedN) : undefined;
             let N: number;
             if (explicitN !== undefined) {
@@ -442,14 +491,44 @@ export class ExecutionEngine {
                else if (sr.params?.side === 'right') pair.right = sr;
             }
 
-            // Initialize left registers from external wires (before iteration 0) — with safe defaults
+            // Clear per-execution port values on loop entry. Without this, a
+            // loop that runs 0 iterations on a later outer iteration would
+            // read the previous execution's stale tunnel/SR values instead
+            // of falling back to type defaults / SR initial passthrough.
+            // Input tunnels and SR left inputs hold external values — keep those.
+            for (const tunnel of outputTunnels) {
+               delete this.runtime.portValues[`${tunnel.id}_input`];
+            }
             for (const [, pair] of srPairs) {
+               if (pair.right) {
+                  delete this.runtime.portValues[`${pair.right.id}_input`];
+                  delete this.runtime.portValues[`${pair.right.id}_output`];
+               }
+            }
+            // Same for the condition terminal, unless it is wired from
+            // outside the loop (then its value is an external input).
+            const condPort = node.type === 'structure.forLoop' ? 'conditional' : 'stop';
+            const condWiredFromOutside = this.graph.edges.some(e =>
+              e.targetNode === node.id && e.targetPort === condPort &&
+              !this.isDescendantOf(e.sourceNode, node.id));
+            if (!condWiredFromOutside) {
+               delete this.runtime.portValues[`${node.id}_${condPort}`];
+            }
+
+            // Initialize left registers from external wires (before iteration 0) — with safe defaults.
+            // Remember the initial value per pair: with 0 iterations the right
+            // side passes it through unchanged (LabVIEW semantics).
+            const srInitValues = new Map<string, any>();
+            for (const [pairId, pair] of srPairs) {
                if (pair.left) {
                   let initVal = this.runtime.portValues[`${pair.left.id}_input`];
                   if (initVal === undefined) {
-                    // LabVIEW default: 0/false/"" depending on connected type — fall back to 0
-                    initVal = defaultForTunnelType(pair.left.id);
+                    // Uninitialized SR: type default inferred from the right
+                    // side's wiring / consumers (the left has no incoming wire).
+                    initVal = this.defaultForType(
+                      this.inferShiftRegisterType(pair.left.id, pair.right?.id));
                   }
+                  srInitValues.set(pairId, initVal);
                   this.setPortValue(`${pair.left.id}_output`, initVal);
                   const lEdges = this.edgeByNodePort.get(`${pair.left.id}_output`) || [];
                   for (const edge of lEdges) {
@@ -462,7 +541,14 @@ export class ExecutionEngine {
             const forHasConditional = node.type === 'structure.forLoop' ? Boolean(node.params?.hasConditional) : false;
             const forCondMode = node.params?.conditionalMode || 'stopIfTrue';
             const whileCondMode = node.params?.conditionMode || 'stopIfTrue';
-            const whileMaxIter = Number(node.params?.maxIterations) || (node.type === 'structure.whileLoop' ? 100000 : 0);
+            // While maxIterations: missing/non-numeric = 100000 safety cap
+            // (registry default); explicit 0 or negative = unlimited (still
+            // abortable); positive = hard cap that throws when exceeded.
+            const rawWhileMax = node.params?.maxIterations;
+            const parsedWhileMax = rawWhileMax === undefined ? NaN : Number(rawWhileMax);
+            const whileMaxIter = !isFinite(parsedWhileMax)
+              ? 100000
+              : parsedWhileMax > 0 ? Math.trunc(parsedWhileMax) : Infinity;
             const forMaxIter = Number(node.params?.maxIterations) || 0; // 0 = no limit for For
 
             const runIteration = async (iterationIndex: number) => {
@@ -509,12 +595,22 @@ export class ExecutionEngine {
 
                await this.executeSubgraph(node.id);
 
-               // Collect output tunnel values for indexing
+               // Collect output tunnel values for indexing. An undefined
+               // element (e.g. out-of-bounds Index Array) becomes the
+               // element type's default — inferred from earlier collected
+               // elements when possible, else from the tunnel's wiring —
+               // so collected arrays never contain undefined (which would
+               // serialize to null and poison downstream consumers).
                for (const tunnel of outputTunnels) {
                   const isIndexing = tunnel.params?.indexing ?? (node.type === 'structure.forLoop' ? true : false);
                   if (isIndexing && outputCollectors.has(tunnel.id)) {
-                     const val = this.runtime.portValues[`${tunnel.id}_input`];
-                     outputCollectors.get(tunnel.id)!.push(val);
+                     const collector = outputCollectors.get(tunnel.id)!;
+                     let val = this.runtime.portValues[`${tunnel.id}_input`];
+                     if (val === undefined) {
+                        const sample = collector.find(v => v !== undefined);
+                        val = sample !== undefined ? defaultForAny(sample) : defaultForTunnelType(tunnel.id);
+                     }
+                     collector.push(val);
                   }
                }
 
@@ -555,18 +651,22 @@ export class ExecutionEngine {
                }
             } else {
                let count = 0;
-               const maxIter = whileMaxIter > 0 ? whileMaxIter : 100000;
                while (true) {
                   await runIteration(count);
-                  const stopRaw = this.runtime.portValues[`${node.id}_stop`];
-                  const stopCondition = Boolean(stopRaw);
-                  const shouldStop = whileCondMode === 'stopIfTrue' ? stopCondition : !stopCondition;
-                  if (shouldStop) break;
                   count++;
+                  // Unwired condition terminal (undefined) means "no stop
+                  // condition" in BOTH modes: loop until abort/maxIterations.
+                  // (Previously continueIfTrue treated undefined as false and
+                  // stopped after exactly one iteration.)
+                  const stopRaw = this.runtime.portValues[`${node.id}_stop`];
+                  if (stopRaw !== undefined) {
+                    const stopCondition = Boolean(stopRaw);
+                    const shouldStop = whileCondMode === 'stopIfTrue' ? stopCondition : !stopCondition;
+                    if (shouldStop) break;
+                  }
                   if (count % 50 === 0) await new Promise<void>(r => setTimeout(r, 0));
-                  if (count >= maxIter) {
-                    if (whileMaxIter > 0) throw new Error(`While Loop "${node.id}" exceeded maxIterations ${maxIter}. Check stop condition.`);
-                    else throw new Error("While Loop Timeout: exceeded 100,000 iterations. Check your stop condition or add a counter check.");
+                  if (count >= whileMaxIter) {
+                    throw new Error(`While Loop "${node.id}" exceeded maxIterations ${whileMaxIter}. Check stop condition.`);
                   }
                }
             }
@@ -595,10 +695,15 @@ export class ExecutionEngine {
                }
             }
 
-            // After loop: propagate right shift register outputs outward
-            for (const [, pair] of srPairs) {
+            // After loop: propagate right shift register outputs outward.
+            // With 0 iterations neither right port was ever written, so the
+            // initial value passes straight through (LabVIEW semantics).
+            for (const [pairId, pair] of srPairs) {
                if (pair.right) {
-                  const finalVal = this.runtime.portValues[`${pair.right.id}_input`] ?? this.runtime.portValues[`${pair.right.id}_output`] ?? defaultForTunnelType(pair.right.id);
+                  const finalVal = this.runtime.portValues[`${pair.right.id}_input`]
+                    ?? this.runtime.portValues[`${pair.right.id}_output`]
+                    ?? srInitValues.get(pairId)
+                    ?? this.defaultForType(this.inferShiftRegisterType(pair.left?.id, pair.right.id));
                   this.setPortValue(`${pair.right.id}_output`, finalVal);
                   const rEdges = this.edgeByNodePort.get(`${pair.right.id}_output`) || [];
                   for (const edge of rEdges) {
@@ -617,32 +722,51 @@ export class ExecutionEngine {
            // no match falls back to the configured default case.
            const caseToExecute = resolveCaseToExecute(selectorValue, mode, cases, defaultCase);
 
+           // Output tunnels: at least one incoming wire from anywhere inside
+           // the case (any depth — e.g. a nested loop's output tunnel).
+           // The branch a source belongs to is the caseId of the direct
+           // child of the case structure on its ancestor chain; caseId
+           // undefined means the source exists in every branch.
+           const caseChildOnChain = (srcId: string): NodeInstance | undefined => {
+             let cur = this.nodeMap.get(srcId);
+             const seen = new Set<string>();
+             while (cur && cur.id !== node.id) {
+               if (seen.has(cur.id)) return undefined;
+               seen.add(cur.id);
+               if (cur.parent === node.id) return cur;
+               if (!cur.parent) return undefined;
+               cur = this.nodeMap.get(cur.parent);
+             }
+             return undefined;
+           };
+           const caseTunnels = this.graph.nodes.filter(n => n.parent === node.id && n.type === 'io.tunnel');
+           const outputCaseTunnels = caseTunnels.filter(tunnel =>
+             this.graph.edges.some(e => e.targetNode === tunnel.id && caseChildOnChain(e.sourceNode) !== undefined));
+           // Clear stale values from a previous execution of this case
+           // (e.g. inside an outer loop) before running the branch.
+           for (const tunnel of outputCaseTunnels) {
+             delete this.runtime.portValues[`${tunnel.id}_input`];
+           }
+
            // Execute only the selected case subgraph
            await this.executeSubgraph(node.id, node.id, caseToExecute);
 
            // LabVIEW: an output tunnel not wired in the executed case outputs
            // the default value of its data type (instead of stale/undefined).
-           const caseTunnels = this.graph.nodes.filter(n => n.parent === node.id && n.type === 'io.tunnel');
-           for (const tunnel of caseTunnels) {
+           for (const tunnel of outputCaseTunnels) {
              const incoming = this.graph.edges.filter(e => e.targetNode === tunnel.id);
-             // Output tunnel = at least one incoming wire from inside the case.
-             const isOutputTunnel = incoming.some(e => {
-               const src = this.nodeMap.get(e.sourceNode);
-               return src !== undefined && src.parent === node.id;
-             });
-             if (!isOutputTunnel) continue;
              const wiredInExecutedCase = incoming.some(e => {
-               const src = this.nodeMap.get(e.sourceNode);
-               return src !== undefined && src.parent === node.id && src.caseId === caseToExecute;
+               const child = caseChildOnChain(e.sourceNode);
+               return child !== undefined && (child.caseId === undefined || child.caseId === caseToExecute);
              });
              const inputVal = this.runtime.portValues[`${tunnel.id}_input`];
-             if (!wiredInExecutedCase || inputVal === undefined) {
-               const defVal = this.defaultForTunnelTypeById(tunnel.id);
-               this.setPortValue(`${tunnel.id}_output`, defVal);
-               const tEdges = this.edgeByNodePort.get(`${tunnel.id}_output`) || [];
-               for (const edge of tEdges) {
-                 this.setPortValue(`${edge.targetNode}_${edge.targetPort}`, defVal);
-               }
+             const outVal = wiredInExecutedCase && inputVal !== undefined
+               ? inputVal
+               : this.defaultForTunnelTypeById(tunnel.id);
+             this.setPortValue(`${tunnel.id}_output`, outVal);
+             const tEdges = this.edgeByNodePort.get(`${tunnel.id}_output`) || [];
+             for (const edge of tEdges) {
+               this.setPortValue(`${edge.targetNode}_${edge.targetPort}`, outVal);
              }
            }
         } else {
@@ -681,22 +805,27 @@ export class ExecutionEngine {
            }
         }
 
-        // Propagate outputs
+        // Propagate outputs. An output explicitly present in the result
+        // propagates even when undefined (e.g. out-of-bounds Index Array):
+        // that clears the downstream port so consumers apply their type
+        // defaults instead of reusing the previous iteration's stale value.
+        // Outputs absent from the result are not touched — structures
+        // return {} here and propagate their `i` terminal manually during
+        // iterations, so clearing it after the loop would be wrong.
         for (const port of def.outputs) {
            const key = port.name;
+           if (!(key in result)) continue;
            const val = result[key];
 
-            if (val !== undefined) {
-              this.setPortValue(`${node.id}_${key}`, val);
+           this.setPortValue(`${node.id}_${key}`, val);
 
-              // Direct edge propagation across anywhere in the graph!
-              const outEdges = this.edgeByNodePort.get(`${node.id}_${key}`) || [];
-              for (const edge of outEdges) {
-                 if (edge.sourceNode === node.id) {
-                    this.setPortValue(`${edge.targetNode}_${edge.targetPort}`, val);
-                 }
+           // Direct edge propagation across anywhere in the graph!
+           const outEdges = this.edgeByNodePort.get(`${node.id}_${key}`) || [];
+           for (const edge of outEdges) {
+              if (edge.sourceNode === node.id) {
+                 this.setPortValue(`${edge.targetNode}_${edge.targetPort}`, val);
               }
-            }
+           }
         }
 
         this.setNodeStateBuffered(node.id, 'done');

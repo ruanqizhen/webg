@@ -135,3 +135,24 @@ describe('新增节点：随机与时间', () => {
     expect(timestamp).toBeLessThanOrEqual(Date.now());
   });
 });
+
+describe('未接线输入默认值', () => {
+  it('greater/less 未接线一端按 0 算', async () => {
+    expect(await outputs('logic.greater', { A: 5 })).toEqual({ result: true });
+    expect(await outputs('logic.less', { B: 5 })).toEqual({ result: true });
+    expect(await outputs('logic.greater', {})).toEqual({ result: false });
+    expect(await outputs('logic.less', {})).toEqual({ result: false });
+  });
+
+  it('divide 未接线 A 得 0，未接线 B 是除零', async () => {
+    expect(await outputs('math.divide', { B: 2 })).toEqual({ result: 0 });
+    await expect(outputs('math.divide', { A: 1 })).rejects.toThrow('Division by zero');
+  });
+
+  it('常量节点缺 params.value 时用类型默认值', async () => {
+    expect(await outputs('source.number')).toEqual({ value: 0 });
+    expect(await outputs('source.string')).toEqual({ value: '' });
+    expect(await outputs('source.boolean')).toEqual({ value: false });
+    expect(await outputs('source.array')).toEqual({ value: [] });
+  });
+});
