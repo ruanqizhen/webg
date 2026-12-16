@@ -13,6 +13,11 @@ import { Button } from '../ui/button';
 import { BadgeDot } from '../ui/badge-dot';
 import { useEffect, useRef, useState } from 'react';
 
+/** Rejections that just mean "the user stopped the run" — never shown as errors. */
+function isBenignStop(err: any): boolean {
+  return err?.message === 'Execution Aborted' || err?.message === 'reset' || err?.message === 'superseded';
+}
+
 export function Toolbar({ onZoomFit }: { onZoomFit?: () => void }) {
   const { clearGraph, nodes, edges, uiControls } = useGraphStore();
   const { exportProject, loadProject, openVI } = useProjectStore.getState();
@@ -24,74 +29,98 @@ export function Toolbar({ onZoomFit }: { onZoomFit?: () => void }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const engineRef = useRef<ExecutionEngine | null>(null);
 
-  const handleRun = async () => {
-    if (nodes.length === 0) return;
-    if (engineRef.current) return;
-    try {
-      // Clear stale port values / node states from previous runs (deleted nodes, rewired edges)
-      runtimeStore.resetRuntime();
-      runtimeStore.setRunning(true);
-      runtimeStore.setError(null);
-      runtimeStore.setStepMode(false);
-      const engine = new ExecutionEngine(
-         { nodes, edges, uiControls },
-         useRuntimeStore.getState(),
-         runtimeStore.setNodeState,
-         runtimeStore.setPortValue,
-         undefined,
-         true
+  // Pre-run checks shared by Run and Step. Returns false when the run
+  // should not start (empty diagram, or user declines despite type errors).
+  const confirmRun = (): boolean => {
+    if (nodes.length === 0) {
+      runtimeStore.setError('Nothing to run: the diagram is empty.');
+      return false;
+    }
+    const errors = useTypeErrorStore.getState().errors;
+    if (errors.length > 0) {
+      return window.confirm(
+        `There ${errors.length === 1 ? 'is 1 type error' : `are ${errors.length} type errors`} (broken arrow). Run anyway?`
       );
-      engineRef.current = engine;
+    }
+    return true;
+  };
+
+  const handleRun = async () => {
+    if (engineRef.current) return;
+    if (!confirmRun()) return;
+    // Clear stale port values / node states from previous runs (deleted nodes, rewired edges)
+    runtimeStore.resetRuntime();
+    runtimeStore.setRunning(true);
+    runtimeStore.setError(null);
+    runtimeStore.setStepMode(false);
+    const engine = new ExecutionEngine(
+       { nodes, edges, uiControls },
+       useRuntimeStore.getState(),
+       runtimeStore.setNodeState,
+       runtimeStore.setPortValue,
+       undefined,
+       true
+    );
+    engineRef.current = engine;
+    try {
       await engine.executeAll();
     } catch (err: any) {
-      if (err.message !== 'Execution Aborted') {
+      if (!isBenignStop(err)) {
         runtimeStore.setError(err.message || 'Unknown execution error');
       }
     } finally {
-      engineRef.current = null;
-      runtimeStore.setRunning(false);
+      // Only the current engine may clear run state: a stopped engine
+      // unwinding late must not kill a newer run's Stop button.
+      if (engineRef.current === engine) {
+        engineRef.current = null;
+        runtimeStore.setRunning(false);
+      }
     }
   };
 
   const handleStepRun = async () => {
-    if (nodes.length === 0) return;
     if (engineRef.current) return;
-    try {
-      // Clear stale port values / node states from previous runs (deleted nodes, rewired edges)
-      runtimeStore.resetRuntime();
-      runtimeStore.setRunning(true);
-      runtimeStore.setError(null);
-      runtimeStore.setStepMode(true);
-      const engine = new ExecutionEngine(
-         { nodes, edges, uiControls },
-         useRuntimeStore.getState(),
-         runtimeStore.setNodeState,
-         runtimeStore.setPortValue,
-         {
-           isPaused: () => runtimeStore.checkIsPaused(),
-           onContinue: () => {},
-           onNodeStart: (nodeId) => runtimeStore.setCurrentStepNode(nodeId),
-           onNodeFinish: () => runtimeStore.setCurrentStepNode(null),
-           shouldPause: async (nodeId) => {
-             const node = nodes.find(n => n.id === nodeId);
-             if (runtimeStore.isStepMode || node?.breakpoint) {
-               runtimeStore.setCurrentStepNode(nodeId);
-               await runtimeStore.waitForStep();
-               return true;
-             }
-             return false;
+    if (!confirmRun()) return;
+    // Clear stale port values / node states from previous runs (deleted nodes, rewired edges)
+    runtimeStore.resetRuntime();
+    runtimeStore.setRunning(true);
+    runtimeStore.setError(null);
+    runtimeStore.setStepMode(true);
+    const engine = new ExecutionEngine(
+       { nodes, edges, uiControls },
+       useRuntimeStore.getState(),
+       runtimeStore.setNodeState,
+       runtimeStore.setPortValue,
+       {
+         // Read fresh store state inside callbacks: the render-time
+         // snapshot still has isStepMode=false at click time, which made
+         // Step run straight through without pausing.
+         isPaused: () => useRuntimeStore.getState().checkIsPaused(),
+         onContinue: () => {},
+         onNodeStart: (nodeId) => useRuntimeStore.getState().setCurrentStepNode(nodeId),
+         onNodeFinish: () => useRuntimeStore.getState().setCurrentStepNode(null),
+         shouldPause: async (nodeId) => {
+           const rt = useRuntimeStore.getState();
+           const node = nodes.find(n => n.id === nodeId);
+           if (rt.isStepMode || node?.breakpoint) {
+             rt.setCurrentStepNode(nodeId);
+             await rt.waitForStep();
+             return true;
            }
+           return false;
          }
-      );
-      engineRef.current = engine;
+       }
+    );
+    engineRef.current = engine;
+    try {
       await engine.executeAll();
     } catch (err: any) {
-      if (err.message !== 'Execution Aborted') {
+      if (!isBenignStop(err)) {
         runtimeStore.setError(err.message || 'Unknown execution error');
       }
     } finally {
-      engineRef.current = null;
-      if (!runtimeStore.isPaused) {
+      if (engineRef.current === engine) {
+        engineRef.current = null;
         runtimeStore.setRunning(false);
         runtimeStore.setStepMode(false);
       }
@@ -99,10 +128,23 @@ export function Toolbar({ onZoomFit }: { onZoomFit?: () => void }) {
   };
 
   const handleStop = () => {
+    // Abort and unblock any step pause. Run state is cleared by the run's
+    // finally once the engine settles (abort interrupts Wait, so this is
+    // prompt). Clearing it here would let a new run start while the old
+    // engine is still unwinding.
+    engineRef.current?.abort();
+    runtimeStore.resetDebug();
+  };
+
+  // Load/Clear replace the graph under a possibly running engine: abort it
+  // and detach immediately so it can't write into the new graph and Run
+  // isn't blocked. The identity check in each run's finally keeps the old
+  // engine from clearing a newer run's state when it settles.
+  const stopAndDetachEngine = () => {
     engineRef.current?.abort();
     engineRef.current = null;
-    runtimeStore.setRunning(false);
     runtimeStore.resetDebug();
+    runtimeStore.setRunning(false);
   };
 
   // A run belongs to its VI: the runtime store is single-VI, so switching
@@ -141,6 +183,7 @@ export function Toolbar({ onZoomFit }: { onZoomFit?: () => void }) {
 
   const handleClear = () => {
     if (window.confirm('Clear the entire project? This action cannot be undone.')) {
+      stopAndDetachEngine();
       clearGraph();
     }
   };
@@ -183,6 +226,19 @@ export function Toolbar({ onZoomFit }: { onZoomFit?: () => void }) {
         const result = event.target?.result;
         if (typeof result !== 'string') throw new Error('Invalid file content');
         const data = JSON.parse(result);
+        // Importing replaces the whole project (all tabs): confirm when
+        // there is work to lose, and stop any run first so the old engine
+        // can't keep writing into the loaded graph. (Loading a file whose
+        // activeViId matches the current one doesn't trigger the tab-switch
+        // stop effect, so this must be explicit.)
+        const project = useProjectStore.getState();
+        const hasContent =
+          useGraphStore.getState().nodes.length > 0 ||
+          project.vis.some(v => v.id !== project.activeViId && v.graph.nodes.length > 0);
+        if (hasContent && !window.confirm('Load this file? It will replace the current project (all tabs). Unsaved work will be lost.')) {
+          return;
+        }
+        stopAndDetachEngine();
         // v2 project file, or a v1 single graph (old .webg / bare JSON):
         // the latter becomes one VI named after the file.
         const baseName = file.name.replace(/\.(webg|json)$/i, '') || 'Untitled 1';
