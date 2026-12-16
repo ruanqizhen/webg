@@ -5,13 +5,13 @@ import { generateId, deepClone } from '../lib/utils';
 import { useTypeErrorStore } from './useTypeErrorStore';
 
 interface GraphState extends Graph {
-  addNode: (node: NodeInstance) => void;
+  addNode: (node: NodeInstance, skipHistory?: boolean) => void;
   updateNode: (id: string, updates: Partial<NodeInstance>, skipHistory?: boolean) => void;
-  removeNode: (id: string) => void;
+  removeNode: (id: string, skipHistory?: boolean) => void;
   removeNodes: (ids: string[]) => void;
 
-  addEdge: (edge: Edge) => void;
-  removeEdge: (id: string) => void;
+  addEdge: (edge: Edge, skipHistory?: boolean) => void;
+  removeEdge: (id: string, skipHistory?: boolean) => void;
   removeEdges: (ids: string[]) => void;
 
   addUIControl: (control: UIControl, terminalNode: NodeInstance) => void;
@@ -78,8 +78,8 @@ export const useGraphStore = create<GraphState>((set, get) => {
     edges: [],
     uiControls: [],
 
-    addNode: (node) => {
-      saveToHistory();
+    addNode: (node, skipHistory) => {
+      if (!skipHistory) saveToHistory();
       set((state) => ({ nodes: [...state.nodes, { ...node, id: node.id || generateId() }] }));
     },
 
@@ -90,8 +90,8 @@ export const useGraphStore = create<GraphState>((set, get) => {
       }));
     },
 
-    removeNode: (id) => {
-      saveToHistory();
+    removeNode: (id, skipHistory) => {
+      if (!skipHistory) saveToHistory();
       // Clear type errors involving this node
       try { useTypeErrorStore.getState().removeByNode(id); } catch {}
       set((state) => {
@@ -179,8 +179,8 @@ export const useGraphStore = create<GraphState>((set, get) => {
       });
     },
 
-    addEdge: (newEdge) => {
-      saveToHistory();
+    addEdge: (newEdge, skipHistory) => {
+      if (!skipHistory) saveToHistory();
       set((state) => {
         const sourceNode = state.nodes.find(n => n.id === newEdge.sourceNode);
         const targetNode = state.nodes.find(n => n.id === newEdge.targetNode);
@@ -340,8 +340,8 @@ export const useGraphStore = create<GraphState>((set, get) => {
       });
     },
 
-    removeEdge: (id) => {
-      saveToHistory();
+    removeEdge: (id, skipHistory) => {
+      if (!skipHistory) saveToHistory();
       set((state) => {
         const edge = state.edges.find(e => e.id === id);
         if (edge) {

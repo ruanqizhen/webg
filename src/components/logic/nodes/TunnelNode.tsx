@@ -12,7 +12,10 @@ export function TunnelNode({ id, selected }: NodeProps) {
   const nodeState = useRuntimeStore(s => s.nodeState[id] || 'idle');
   const val = useRuntimeStore(s => s.portValues[`${id}_output`]);
   const setSelectedNodeId = useUIStore(s => s.setSelectedNodeId);
-  const { updateNode, addNode, removeNode } = useGraphStore();
+  const addSelectedNodeId = useUIStore(s => s.addSelectedNodeId);
+  const updateNode = useGraphStore(s => s.updateNode);
+  const addNode = useGraphStore(s => s.addNode);
+  const removeNode = useGraphStore(s => s.removeNode);
 
   const [showMenu, setShowMenu] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
@@ -42,50 +45,52 @@ export function TunnelNode({ id, selected }: NodeProps) {
   const side = isShiftRegister ? (node?.params?.side || 'left') : 'left';
   const isLeft = side === 'left';
 
-  let tunnelType = 'any';
-  let currId = id;
-  const allNodesSub = useGraphStore(s => s.nodes);
-  const allEdgesSub = useGraphStore(s => s.edges);
-  for (let i = 0; i < 50; i++) {
-     const inEdge = allEdgesSub.find(e => e.targetNode === currId);
-     if (!inEdge) break;
-     const srcNode = allNodesSub.find(n => n.id === inEdge.sourceNode);
-     if (!srcNode) break;
-     if (srcNode.type !== 'io.tunnel' && srcNode.type !== 'io.shiftRegister') {
-        const def = NodeRegistry[srcNode.type];
-        const portDef = (srcNode.outputs || def?.outputs || []).find((p: { name: string; type: string }) => p.name === inEdge.sourcePort);
-        tunnelType = portDef?.type || 'any';
-        if (srcNode.type === 'source.number' && srcNode.params?.numberType === 'integer') tunnelType = 'integer';
-        break;
-     }
-     currId = srcNode.id;
-  }
+  // Derived as primitives inside selectors so unrelated graph changes
+  // (drag ticks elsewhere) don't re-render every tunnel.
+  const tunnelType = useGraphStore(s => {
+    let currId = id;
+    for (let i = 0; i < 50; i++) {
+       const inEdge = s.edges.find(e => e.targetNode === currId);
+       if (!inEdge) break;
+       const srcNode = s.nodes.find(n => n.id === inEdge.sourceNode);
+       if (!srcNode) break;
+       if (srcNode.type !== 'io.tunnel' && srcNode.type !== 'io.shiftRegister') {
+          const def = NodeRegistry[srcNode.type];
+          const portDef = (srcNode.outputs || def?.outputs || []).find((p: { name: string; type: string }) => p.name === inEdge.sourcePort);
+          if (srcNode.type === 'source.number' && srcNode.params?.numberType === 'integer') return 'integer';
+          return portDef?.type || 'any';
+       }
+       currId = srcNode.id;
+    }
+    return 'any';
+  });
 
   const bgColor = getTypeColor(tunnelType);
 
-  let isFullyWired = true;
-  if (!isShiftRegister && node && node.parent) {
-     const pNode = allNodesSub.find(n => n.id === node.parent);
-     if (pNode?.type === 'structure.case') {
-        const tunnelInputEdges = allEdgesSub.filter(e => e.targetNode === id);
-        const isOutputTunnel = tunnelInputEdges.some(e => {
-            const eNode = allNodesSub.find(n => n.id === e.sourceNode);
-            return eNode?.parent === pNode.id;
-        });
-        if (isOutputTunnel) {
-           const requiredCases = pNode.params?.cases || ['true', 'false'];
-           const wiredCases = new Set<string>();
-           tunnelInputEdges.forEach(e => {
-              const eNode = allNodesSub.find(n => n.id === e.sourceNode);
-              if (eNode?.caseId) wiredCases.add(eNode.caseId);
-           });
-           isFullyWired = requiredCases.every((c: string) => wiredCases.has(c));
-        }
-     }
-  }
+  const isFullyWired = useGraphStore(s => {
+    const self = s.nodes.find(n => n.id === id);
+    if (!self || self.type === 'io.shiftRegister' || !self.parent) return true;
+    const pNode = s.nodes.find(n => n.id === self.parent);
+    if (pNode?.type !== 'structure.case') return true;
+    const tunnelInputEdges = s.edges.filter(e => e.targetNode === id);
+    const isOutputTunnel = tunnelInputEdges.some(e => {
+        const eNode = s.nodes.find(n => n.id === e.sourceNode);
+        return eNode?.parent === pNode.id;
+    });
+    if (!isOutputTunnel) return true;
+    const requiredCases = pNode.params?.cases || ['true', 'false'];
+    const wiredCases = new Set<string>();
+    tunnelInputEdges.forEach(e => {
+       const eNode = s.nodes.find(n => n.id === e.sourceNode);
+       if (eNode?.caseId) wiredCases.add(eNode.caseId);
+    });
+    return requiredCases.every((c: string) => wiredCases.has(c));
+  });
 
   const handleContextMenu = (e: React.MouseEvent) => {
-    if (!isInLoop) return;
+    // Case-structure tunnels get a menu too (Delete); indexing/shift
+    // register options below stay loop-only.
+    if (!isInLoop && parentNode?.type !== 'structure.case') return;
     e.preventDefault();
     e.stopPropagation();
     setMenuPos({ x: e.clientX, y: e.clientY });
@@ -105,45 +110,51 @@ export function TunnelNode({ id, selected }: NodeProps) {
     const isLeftEdge = (node?.position?.x ?? 0) < pW / 2;
     const pairId = generateId();
 
+    // One history entry for the pair conversion.
+    useGraphStore.getState().pushHistory();
     updateNode(id, {
       type: 'io.shiftRegister',
       params: { pairId, side: isLeftEdge ? 'left' : 'right' }
-    });
+    }, true);
 
-    // Spawn partner with unique id
+    // Spawn partner with unique id, pinned to the opposite border
     addNode({
       id: generateId(),
       type: 'io.shiftRegister',
-      position: { x: isLeftEdge ? pW - 20 : 0, y: node?.position?.y || 0 },
+      position: { x: isLeftEdge ? pW - 16 : 0, y: node?.position?.y || 0 },
       parent: node?.parent,
       inputs: [],
       outputs: [],
       params: { pairId, side: isLeftEdge ? 'right' : 'left' }
-    });
+    }, true);
   };
 
   const revertToTunnel = () => {
     setShowMenu(false);
-    
+
+    // One history entry for the pair removal + conversion.
+    useGraphStore.getState().pushHistory();
+
     // Find pair and delete it
     const pairId = node?.params?.pairId;
     if (pairId) {
       const pairNode = useGraphStore.getState().nodes.find(n =>
         n.parent === node?.parent &&
         n.type === 'io.shiftRegister' &&
-        n.params?.pairId === pairId && 
+        n.params?.pairId === pairId &&
         n.id !== id
       );
       if (pairNode) {
-        removeNode(pairNode.id);
+        removeNode(pairNode.id, true);
       }
     }
 
-    // Convert current back to indexing tunnel
+    // Convert back to a tunnel with the parent loop's indexing default
+    // (For = indexing, While = non-indexing), not a hardcoded true.
     updateNode(id, {
       type: 'io.tunnel',
-      params: { indexing: true }
-    });
+      params: { indexing: isForLoop }
+    }, true);
   };
 
   const displayVal = val !== undefined ? (
@@ -155,7 +166,7 @@ export function TunnelNode({ id, selected }: NodeProps) {
       <div
         className={`relative w-4 h-4 flex items-center justify-center rounded-[2px] cursor-pointer hover:scale-110 transition-transform ${isFullyWired ? 'shadow-[inset_0_1px_1px_rgba(255,255,255,0.4),0_1px_2px_rgba(0,0,0,0.3)]' : ''} ${selected ? 'ring-2 ring-ring ring-offset-1' : ''} ${nodeState === 'running' ? 'animate-pulse' : ''}`}
         style={isFullyWired ? { backgroundColor: bgColor, border: '1px solid hsl(var(--foreground) / 0.2)' } : { backgroundColor: 'hsl(var(--card))', border: `2px solid ${bgColor}` }}
-        onClick={(e) => { e.stopPropagation(); setSelectedNodeId(id); }}
+        onClick={(e) => { e.stopPropagation(); if (e.shiftKey) addSelectedNodeId(id); else setSelectedNodeId(id); }}
         onContextMenu={handleContextMenu}
         title={isShiftRegister ? `Shift Register (${side}) ${displayVal}` : (displayVal !== '' ? displayVal : 'Tunnel')}
       >
@@ -180,14 +191,18 @@ export function TunnelNode({ id, selected }: NodeProps) {
           <div className="fixed z-[9999] bg-popover rounded-lg shadow-xl border border-border py-1 min-w-[180px] text-xs animate-in fade-in zoom-in-95 duration-100" style={{ left: menuPos.x, top: menuPos.y }}>
             {!isShiftRegister && (
               <>
-                <button className="w-full text-left px-3 py-1.5 hover:bg-accent hover:text-accent-foreground flex items-center gap-2 transition-colors" onClick={toggleIndexing}>
-                  <span className="text-[11px] font-mono w-4">{isIndexing ? '■' : '[ ]'}</span>{isIndexing ? 'Disable Indexing' : 'Enable Indexing'}
-                </button>
-                <div className="h-px bg-border my-1 mx-2" />
-                <button className="w-full text-left px-3 py-1.5 hover:bg-accent hover:text-accent-foreground flex items-center gap-2 transition-colors" onClick={replaceWithShiftRegister}>
-                  <span className="text-sm font-medium w-4 text-center">↻</span>Replace with Shift Register
-                </button>
-                <div className="h-px bg-border my-1 mx-2" />
+                {isInLoop && (
+                  <>
+                    <button className="w-full text-left px-3 py-1.5 hover:bg-accent hover:text-accent-foreground flex items-center gap-2 transition-colors" onClick={toggleIndexing}>
+                      <span className="text-[11px] font-mono w-4">{isIndexing ? '■' : '[ ]'}</span>{isIndexing ? 'Disable Indexing' : 'Enable Indexing'}
+                    </button>
+                    <div className="h-px bg-border my-1 mx-2" />
+                    <button className="w-full text-left px-3 py-1.5 hover:bg-accent hover:text-accent-foreground flex items-center gap-2 transition-colors" onClick={replaceWithShiftRegister}>
+                      <span className="text-sm font-medium w-4 text-center">↻</span>Replace with Shift Register
+                    </button>
+                    <div className="h-px bg-border my-1 mx-2" />
+                  </>
+                )}
                 <button className="w-full text-left px-3 py-1.5 hover:bg-destructive/10 text-destructive flex items-center gap-2" onClick={() => { setShowMenu(false); removeNode(id); }}>
                   <span className="w-4 text-center">🗑</span>Delete Tunnel
                 </button>

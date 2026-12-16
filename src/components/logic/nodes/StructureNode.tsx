@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Handle, Position, NodeResizer, type NodeProps } from 'reactflow';
 import { NodeRegistry } from '../../../engine/registry';
@@ -7,6 +7,7 @@ import { getTypeColor, getStructureColor } from '../../../lib/colors';
 import { useRuntimeStore } from '../../../store/useRuntimeStore';
 import { useUIStore } from '../../../store/useUIStore';
 import { useGraphStore } from '../../../store/useGraphStore';
+import { childSize, growStructureToFit, fitAncestors } from '../../../lib/structureFit';
 import type { PortDefinition } from '../../../types/runtime';
 import { Repeat, RefreshCw, Layers } from 'lucide-react';
 
@@ -31,7 +32,7 @@ export function StructureNode({ id, data, type, selected }: NodeProps<StructureN
   const isDropTarget = useUIStore(s => s.dropTargetStructureId === id);
   const setSelectedNodeId = useUIStore(s => s.setSelectedNodeId);
   const clearSelection = useUIStore(s => s.clearSelection);
-  const { updateNode } = useGraphStore();
+  const updateNode = useGraphStore(s => s.updateNode);
   const node = useGraphStore(s => s.nodes.find(n => n.id === id));
 
   const [showMenu, setShowMenu] = useState(false);
@@ -93,6 +94,46 @@ export function StructureNode({ id, data, type, selected }: NodeProps<StructureN
   const structureColor = getStructureColor(type);
   if (isDropTarget) stateBorder = 'border-2 shadow-lg';
 
+  // Left/top resize moves the frame origin; shift children by the opposite
+  // delta so content stays visually put (border nodes re-pin instead).
+  // Resize start pushed the single history entry for the whole gesture.
+  const resizeGeomRef = useRef<{ x: number; y: number } | null>(null);
+  const compensateResize = (params: { x: number; y: number; width: number; height: number }) => {
+    const last = resizeGeomRef.current;
+    resizeGeomRef.current = { x: params.x, y: params.y };
+    if (!last) return;
+    const dx = params.x - last.x;
+    const dy = params.y - last.y;
+    if (dx === 0 && dy === 0) return;
+    const st = useGraphStore.getState();
+    for (const c of st.nodes.filter(n => n.parent === id)) {
+      const cx = c.position?.x ?? 0;
+      const cy = c.position?.y ?? 0;
+      if (c.type === 'io.tunnel' || c.type === 'io.shiftRegister') {
+        const isRight = c.type === 'io.shiftRegister' ? c.params?.side === 'right' : cx > params.width / 2;
+        const nx = isRight ? params.width - 16 : 0;
+        const ny = Math.max(0, Math.min(params.height - 16, cy - dy));
+        if (nx !== cx || ny !== cy) st.updateNode(c.id, { position: { x: nx, y: ny } }, true);
+      } else {
+        st.updateNode(c.id, { position: { x: cx - dx, y: cy - dy } }, true);
+      }
+    }
+  };
+  const handleResizeEnd = (_e: any, params: { x: number; y: number; width: number; height: number }) => {
+    compensateResize(params);
+    resizeGeomRef.current = null;
+    // Shrinking must not leave children protruding: grow back to fit
+    // (border nodes excluded — they are pinned to the frame edge).
+    const st = useGraphStore.getState();
+    const kids = st.nodes.filter(
+      n => n.parent === id && n.type !== 'io.tunnel' && n.type !== 'io.shiftRegister'
+    );
+    if (kids.length > 0) {
+      growStructureToFit(id, kids.map(k => ({ x: k.position?.x ?? 0, y: k.position?.y ?? 0, ...childSize(k) })));
+      fitAncestors(id);
+    }
+  };
+
   const handleCaseChange = (newCase: string) => {
     updateNode(id, { params: { ...node?.params, activeCase: newCase } });
   };
@@ -122,7 +163,12 @@ export function StructureNode({ id, data, type, selected }: NodeProps<StructureN
           minHeight={200}
           handleClassName={selected ? 'structure-resize-handle opacity-100' : 'structure-resize-handle opacity-0 group-hover:opacity-100 transition-opacity'}
           lineClassName={selected ? 'structure-resize-line opacity-100' : 'structure-resize-line opacity-0 group-hover:opacity-100 transition-opacity'}
-          onResizeStart={() => useGraphStore.getState().pushHistory()}
+          onResizeStart={(_e, params) => {
+            useGraphStore.getState().pushHistory();
+            resizeGeomRef.current = { x: params.x, y: params.y };
+          }}
+          onResize={(_e, params) => compensateResize(params)}
+          onResizeEnd={handleResizeEnd}
         />
       </div>
 
@@ -130,7 +176,7 @@ export function StructureNode({ id, data, type, selected }: NodeProps<StructureN
       <div
         className="px-2.5 py-1 text-xs font-medium select-none flex justify-between items-center rounded-t-[2px] bg-muted/60 text-muted-foreground border-b border-border pointer-events-auto cursor-pointer h-8"
         style={isDropTarget ? { backgroundColor: `${structureColor}14` } : undefined}
-        onClick={(e) => { e.stopPropagation(); setSelectedNodeId(id); }}
+        onClick={(e) => { e.stopPropagation(); if (!e.shiftKey) setSelectedNodeId(id); }}
       >
         <span className="flex items-center gap-1.5 tracking-tight">
           <LoopIcon size={12} className={isForLoop ? 'text-[var(--data-integer)]' : isWhileLoop ? 'text-amber-600' : 'text-muted-foreground'} />
