@@ -63,7 +63,16 @@ export function resolveCaseToExecute(
   defaultCase: string | undefined,
 ): string {
   if (mode === 'boolean') {
-    return selector ? 'true' : 'false';
+    // Accept booleans, 'true'/'false' strings (the string 'false' is
+    // truthy and must NOT select the true branch), and numbers
+    // (non-zero = true). Anything else — including an unwired selector —
+    // is the boolean default, false.
+    if (selector === true) return 'true';
+    if (typeof selector === 'string') {
+      return selector.trim().toLowerCase() === 'true' ? 'true' : 'false';
+    }
+    if (typeof selector === 'number') return selector !== 0 ? 'true' : 'false';
+    return 'false';
   }
   for (const c of cases) {
     if (matchCaseLabel(selector, c, mode)) return c;

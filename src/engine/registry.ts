@@ -16,7 +16,7 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     inputs: [],
     outputs: [{ name: 'value', type: 'number' }],
     params: [{ name: 'value', type: 'number', defaultValue: 0 }],
-    executor: (ctx) => ({ outputs: { value: Number(ctx.params.value) } })
+    executor: (ctx) => ({ outputs: { value: Number(ctx.params.value ?? 0) } })
   },
   'source.boolean': {
     type: 'source.boolean',
@@ -24,7 +24,7 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     inputs: [],
     outputs: [{ name: 'value', type: 'boolean' }],
     params: [{ name: 'value', type: 'boolean', defaultValue: false }],
-    executor: (ctx) => ({ outputs: { value: Boolean(ctx.params.value) } })
+    executor: (ctx) => ({ outputs: { value: Boolean(ctx.params.value ?? false) } })
   },
   'source.string': {
     type: 'source.string',
@@ -32,7 +32,7 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     inputs: [],
     outputs: [{ name: 'value', type: 'string' }],
     params: [{ name: 'value', type: 'string', defaultValue: '' }],
-    executor: (ctx) => ({ outputs: { value: String(ctx.params.value) } })
+    executor: (ctx) => ({ outputs: { value: String(ctx.params.value ?? '') } })
   },
   'source.array': {
     type: 'source.array',
@@ -78,9 +78,12 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     inputs: [{ name: 'A', type: 'number' }, { name: 'B', type: 'number' }],
     outputs: [{ name: 'result', type: 'number' }],
     executor: (ctx) => {
-      const b = Number(ctx.inputs.B);
-      if (!isFinite(b) || b === 0) throw new Error("Division by zero");
-      const a = Number(ctx.inputs.A);
+      // Unwired inputs default to 0 like the other math nodes, so an
+      // unwired A yields 0 and an unwired B is a division by zero.
+      const b = Number(ctx.inputs.B ?? 0);
+      if (b === 0) throw new Error("Division by zero");
+      if (!isFinite(b)) throw new Error("Invalid divisor: not a finite number");
+      const a = Number(ctx.inputs.A ?? 0);
       if (!isFinite(a)) throw new Error("Invalid dividend: not a finite number");
       return { outputs: { result: a / b } };
     }
@@ -139,14 +142,14 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     label: 'Greater',
     inputs: [{ name: 'A', type: 'number' }, { name: 'B', type: 'number' }],
     outputs: [{ name: 'result', type: 'boolean' }],
-    executor: (ctx) => ({ outputs: { result: Number(ctx.inputs.A) > Number(ctx.inputs.B) } })
+    executor: (ctx) => ({ outputs: { result: Number(ctx.inputs.A ?? 0) > Number(ctx.inputs.B ?? 0) } })
   },
   'logic.less': {
     type: 'logic.less',
     label: 'Less',
     inputs: [{ name: 'A', type: 'number' }, { name: 'B', type: 'number' }],
     outputs: [{ name: 'result', type: 'boolean' }],
-    executor: (ctx) => ({ outputs: { result: Number(ctx.inputs.A) < Number(ctx.inputs.B) } })
+    executor: (ctx) => ({ outputs: { result: Number(ctx.inputs.A ?? 0) < Number(ctx.inputs.B ?? 0) } })
   },
   'logic.equal': {
     type: 'logic.equal',
@@ -199,10 +202,10 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     outputs: [{ name: 'result', type: 'string' }],
     executor: (ctx) => {
       const s = String(ctx.inputs.s ?? '');
-      const start = Math.max(0, Math.trunc(Number(ctx.inputs.start ?? 0)));
+      const start = Math.max(0, Math.trunc(Number(ctx.inputs.start ?? 0)) || 0);
       const lenRaw = ctx.inputs.length;
       if (lenRaw === undefined || lenRaw === '') return { outputs: { result: s.slice(start) } };
-      const len = Math.max(0, Math.trunc(Number(lenRaw)));
+      const len = Math.max(0, Math.trunc(Number(lenRaw)) || 0);
       return { outputs: { result: s.slice(start, start + len) } };
     }
   },
@@ -267,8 +270,10 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
       { name: 'integer', type: 'boolean', defaultValue: false }
     ],
     executor: (ctx) => {
-      const lo = Math.min(Number(ctx.params.min ?? 0), Number(ctx.params.max ?? 1));
-      const hi = Math.max(Number(ctx.params.min ?? 0), Number(ctx.params.max ?? 1));
+      const minParam = Number(ctx.params.min ?? 0);
+      const maxParam = Number(ctx.params.max ?? 1);
+      const lo = Math.min(isFinite(minParam) ? minParam : 0, isFinite(maxParam) ? maxParam : 1);
+      const hi = Math.max(isFinite(minParam) ? minParam : 0, isFinite(maxParam) ? maxParam : 1);
       const v = lo + Math.random() * (hi - lo);
       return { outputs: { value: ctx.params.integer ? Math.floor(v) : v } };
     }
