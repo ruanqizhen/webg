@@ -284,7 +284,23 @@ export const NodeRegistry: Record<string, NodeDefinition> = {
     executor: async (ctx) => {
       const raw = ctx.inputs.ms !== undefined ? ctx.inputs.ms : (ctx.params.defaultMs ?? 1000);
       const ms = Math.max(0, Number(raw));
-      await new Promise<void>((r) => setTimeout(r, ms));
+      // Race the timer against Stop so aborting a long wait settles
+      // immediately instead of after the full duration.
+      await new Promise<void>((resolve, reject) => {
+        if (ctx.signal?.aborted) {
+          reject(new Error('Execution Aborted'));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error('Execution Aborted'));
+        };
+        const timer = setTimeout(() => {
+          ctx.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        ctx.signal?.addEventListener('abort', onAbort, { once: true });
+      });
       return { outputs: { done: true } };
     }
   },

@@ -19,8 +19,18 @@ export class ExecutionEngine {
   private debugCallbacks?: DebugCallbacks;
   private batchMode: boolean;
   private aborted = false;
+  private abortController = new AbortController();
   private edgeByNodePort = new Map<string, Edge[]>();
   private nodeMap = new Map<string, NodeInstance>();
+
+  // Batch-mode store sync: values are buffered and flushed at most every
+  // BATCH_FLUSH_INTERVAL_MS (plus a final flush when execution settles),
+  // so long loops update the front panel live without a re-render storm.
+  private static readonly BATCH_FLUSH_INTERVAL_MS = 50;
+  private dirtyPortIds = new Set<string>();
+  private dirtyNodeIds = new Set<string>();
+  private lastFlushAt = 0;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     graph: Graph,
@@ -46,40 +56,82 @@ export class ExecutionEngine {
   /** Abort a running execution */
   public abort() {
     this.aborted = true;
+    this.abortController.abort();
   }
 
-  /** Update a port value in the engine's internal runtime. In batch mode defers store sync. */
+  /** Update a port value in the engine's internal runtime. In batch mode the
+   * store sync is deferred to the next throttled flush. */
   private setPortValue(portId: string, value: any) {
     this.runtime.portValues[portId] = value;
-    if (!this.batchMode) {
+    if (this.batchMode) {
+      this.dirtyPortIds.add(portId);
+      this.scheduleFlush();
+    } else {
       this.updatePortValue(portId, value);
     }
   }
 
-  /** Flush all buffered port values to the external store (batch mode only) */
+  /** Flush buffered port values changed since the last flush (batch mode only) */
   private flushPortValues() {
-    if (this.batchMode) {
-      for (const [portId, value] of Object.entries(this.runtime.portValues)) {
-        this.updatePortValue(portId, value);
-      }
+    if (!this.batchMode) return;
+    for (const portId of this.dirtyPortIds) {
+      this.updatePortValue(portId, this.runtime.portValues[portId]);
     }
+    this.dirtyPortIds.clear();
   }
 
-  /** Buffered node-state update: always recorded internally, synced to the store immediately only when not batching. */
+  /** Buffered node-state update: always recorded internally, synced to the
+   * store immediately only when not batching. */
   private setNodeStateBuffered(id: string, s: NodeState) {
     this.runtime.nodeState[id] = s;
-    if (!this.batchMode) {
+    if (this.batchMode) {
+      this.dirtyNodeIds.add(id);
+      this.scheduleFlush();
+    } else {
       this.updateNodeState(id, s);
     }
   }
 
-  /** Flush all buffered node states to the external store (batch mode only) */
+  /** Flush buffered node states changed since the last flush (batch mode only) */
   private flushNodeStates() {
-    if (this.batchMode) {
-      for (const [nodeId, state] of Object.entries(this.runtime.nodeState)) {
-        this.updateNodeState(nodeId, state as NodeState);
-      }
+    if (!this.batchMode) return;
+    for (const nodeId of this.dirtyNodeIds) {
+      this.updateNodeState(nodeId, this.runtime.nodeState[nodeId]);
     }
+    this.dirtyNodeIds.clear();
+  }
+
+  /** Flush everything buffered right now (batch mode only). */
+  private flushBatch() {
+    this.lastFlushAt = Date.now();
+    this.flushPortValues();
+    this.flushNodeStates();
+  }
+
+  /** Throttled flush: immediately if the interval has elapsed, else one
+   * trailing flush when it does. Keeps indicators live during long loops
+   * while bounding store updates to ~20/second. */
+  private scheduleFlush() {
+    if (!this.batchMode || this.flushTimer !== null) return;
+    const elapsed = Date.now() - this.lastFlushAt;
+    if (elapsed >= ExecutionEngine.BATCH_FLUSH_INTERVAL_MS) {
+      this.flushBatch();
+    } else {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        this.flushBatch();
+      }, ExecutionEngine.BATCH_FLUSH_INTERVAL_MS - elapsed);
+    }
+  }
+
+  /** Final flush when execution settles — success, error, or abort alike,
+   * so the front panel always ends up showing the last computed values. */
+  private finishFlush() {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.flushBatch();
   }
 
   /** Build the edge and node lookup maps once for the entire execution */
@@ -298,8 +350,20 @@ export class ExecutionEngine {
       if (this.debugCallbacks?.shouldPause) {
         if (this.aborted) throw new Error("Execution Aborted");
         this.updateNodeState(node.id, 'running');
-        await this.debugCallbacks.shouldPause(node.id);
-        if (this.aborted) throw new Error("Execution Aborted");
+        try {
+          await this.debugCallbacks.shouldPause(node.id);
+        } catch (err) {
+          // Stop/reset while paused at a step or breakpoint: exit cleanly
+          // and don't leave the node showing 'running'.
+          this.runtime.nodeState[node.id] = 'idle';
+          this.updateNodeState(node.id, 'idle');
+          throw err;
+        }
+        if (this.aborted) {
+          this.runtime.nodeState[node.id] = 'idle';
+          this.updateNodeState(node.id, 'idle');
+          throw new Error("Execution Aborted");
+        }
       }
 
       if (this.debugCallbacks?.onNodeStart) {
@@ -325,7 +389,8 @@ export class ExecutionEngine {
           inputs,
           params: node.params || {},
           runtime: this.runtime,
-          nodeId: node.id
+          nodeId: node.id,
+          signal: this.abortController.signal
         };
 
         // Execution Logic
@@ -706,8 +771,14 @@ export class ExecutionEngine {
         }
 
       } catch (err: any) {
-        this.runtime.nodeState[node.id] = 'error';
-        this.updateNodeState(node.id, 'error');
+        if (this.aborted || err?.message === 'Execution Aborted') {
+          // User pressed Stop: not an error, don't paint the node red.
+          this.runtime.nodeState[node.id] = 'idle';
+          this.updateNodeState(node.id, 'idle');
+        } else {
+          this.runtime.nodeState[node.id] = 'error';
+          this.updateNodeState(node.id, 'error');
+        }
         throw err;
       }
 
@@ -759,10 +830,9 @@ export class ExecutionEngine {
     try {
       await this.executeSubgraph(undefined);
     } finally {
-      // Buffered node states always flush (done/error mapping survives failures);
-      // port values only flush on success to avoid surfacing partial garbage on error/abort.
-      this.flushNodeStates();
+      // Always flush, including on error/abort: the front panel must end
+      // up showing the last computed values (e.g. tank level after Stop).
+      this.finishFlush();
     }
-    this.flushPortValues();
   }
 }

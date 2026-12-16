@@ -19,6 +19,9 @@ export interface NodeContext {
   params: Record<string, any>;
   runtime: RuntimeMemory;
   nodeId: string;
+  /** Aborted when the user presses Stop; long-running executors (e.g. Wait)
+   * should race their work against this signal and reject promptly. */
+  signal?: AbortSignal;
 }
 
 export type NodeExecutor = (ctx: NodeContext) => NodeResult | Promise<NodeResult>;
