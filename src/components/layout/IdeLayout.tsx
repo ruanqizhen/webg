@@ -16,7 +16,8 @@ import { generateId, generateUniqueLabel } from '../../lib/utils';
 import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 import { ReactFlowProvider, useReactFlow } from 'reactflow';
 import { NodeRegistry } from '../../engine/registry';
-import { controlDefaults } from '../../lib/controlDefaults';
+import { controlDefaults, cloneControlDefaultValue, createTerminalForControl, getControlPortType } from '../../lib/controlDefaults';
+import { findNonOverlappingPosition, nodesToRects } from '../../lib/layout';
 
 export function IdeLayout() {
   return (
@@ -40,12 +41,32 @@ function IdeLayoutInner() {
   }, []);
 
   const handleFocusNode = useCallback((nodeId: string) => {
-    const node = useGraphStore.getState().nodes.find((n) => n.id === nodeId);
+    const allNodes = useGraphStore.getState().nodes;
+    const node = allNodes.find((n) => n.id === nodeId);
     if (node) {
-      const cx = (node.position?.x ?? 0) + (node.width ?? 120) / 2;
-      const cy = (node.position?.y ?? 0) + (node.height ?? 60) / 2;
-      reactFlow.setCenter(cx, cy, { zoom: 1.5, duration: 500 });
+      // Node positions inside structures are parent-relative; accumulate
+      // ancestor offsets to get the canvas-global center.
+      let gx = node.position?.x ?? 0;
+      let gy = node.position?.y ?? 0;
+      let parentId = node.parent;
+      while (parentId) {
+        const parent = allNodes.find((n) => n.id === parentId);
+        if (!parent) break;
+        gx += parent.position?.x ?? 0;
+        gy += parent.position?.y ?? 0;
+        parentId = parent.parent;
+      }
+      const cx = gx + (node.width ?? 120) / 2;
+      const cy = gy + (node.height ?? 60) / 2;
       useUIStore.getState().setSelectedNodeId(nodeId);
+      // The graph editor only exists in Logic view; switch first and let
+      // it mount before centering.
+      if (useUIStore.getState().viewMode !== 'logic') {
+        useUIStore.getState().setViewMode('logic');
+        setTimeout(() => reactFlow.setCenter(cx, cy, { zoom: 1.5, duration: 500 }), 50);
+      } else {
+        reactFlow.setCenter(cx, cy, { zoom: 1.5, duration: 500 });
+      }
     }
   }, [reactFlow]);
 
@@ -111,28 +132,37 @@ function IdeLayoutInner() {
       const nodeCenterX = position.x + 60;
       const nodeCenterY = position.y + 30;
 
+      // Parent to the DEEPEST containing structure (same innermost rule
+      // as dragging existing nodes), not the first one in array order.
+      let bestDepth = -1;
+      let bestArea = Infinity;
       for (const s of structures) {
-          // Compute global position accumulating all ancestors
+          // Compute global position + nesting depth accumulating ancestors
           let gX = s.position?.x ?? 0;
           let gY = s.position?.y ?? 0;
+          let depth = 0;
           let curParent: string | undefined = s.parent;
           while (curParent) {
             const p = currentNodes.find(n => n.id === curParent);
             if (!p) break;
             gX += p.position?.x ?? 0;
             gY += p.position?.y ?? 0;
+            depth++;
             curParent = p.parent;
           }
           const sW = s.width || 300;
           const sH = s.height || 200;
           if (nodeCenterX > gX && nodeCenterX < gX + sW &&
               nodeCenterY > gY && nodeCenterY < gY + sH) {
-             const isCaseStructure = s.type === 'structure.case';
-             parent = s.id;
-             localX = position.x - gX;
-             localY = position.y - gY;
-             caseId = isCaseStructure ? s.params?.activeCase : undefined;
-             break;
+             const area = sW * sH;
+             if (depth > bestDepth || (depth === bestDepth && area < bestArea)) {
+               bestDepth = depth;
+               bestArea = area;
+               parent = s.id;
+               localX = position.x - gX;
+               localY = position.y - gY;
+               caseId = s.type === 'structure.case' ? s.params?.activeCase : undefined;
+             }
           }
       }
 
@@ -212,29 +242,6 @@ function IdeLayoutInner() {
       const termId = generateId();
       const ctrlId = generateId();
       const direction: 'control' | 'indicator' = controlDef.direction || 'control';
-      const isIndicator = direction === 'indicator';
-
-      const terminalDef: any = {
-        id: termId,
-        type: 'io.terminal',
-        position: { x: 100, y: 100 },
-        inputs: [],
-        outputs: [],
-        params: { value: controlDef.type === 'button' || controlDef.type === 'switch' ? false : 0 }
-      };
-
-      const getPortType = (type: string) => {
-        if (type === 'button' || type === 'switch' || type === 'indicatorLight') return 'boolean';
-        if (type === 'textLabel') return 'string';
-        return 'number';
-      };
-      const portType = getPortType(controlDef.type);
-
-      if (isIndicator) {
-        terminalDef.inputs = [{ name: 'input', type: portType, direction: 'input', id: 'input' }];
-      } else {
-        terminalDef.outputs = [{ name: 'output', type: portType, direction: 'output', id: 'output' }];
-      }
 
       // Check if we are dropping ON an existing Array UI Control
       const currentControls = useGraphStore.getState().uiControls;
@@ -251,10 +258,12 @@ function IdeLayoutInner() {
       if (targetArrayControl) {
           if (controlDef.type === 'array') return;
 
+          // Changing the element type resets the array value: existing
+          // elements would be type-inconsistent with the new element.
           useGraphStore.getState().updateUIControl(targetArrayControl.id, {
               elementDef: {
                  ...controlDef,
-                 defaultValue: controlDefaults[controlDef.type]?.defaultValue ?? 0,
+                 defaultValue: cloneControlDefaultValue(controlDef.type),
                  width: controlDefaults[controlDef.type]?.width,
                  height: controlDefaults[controlDef.type]?.height,
                  min: controlDefaults[controlDef.type]?.min,
@@ -263,15 +272,17 @@ function IdeLayoutInner() {
                  colorOn: controlDefaults[controlDef.type]?.colorOn,
                  colorOff: controlDefaults[controlDef.type]?.colorOff
               },
+              defaultValue: [],
               width: Math.max(targetArrayControl.width || 120, 46 + (controlDefaults[controlDef.type]?.width || (controlDef.type === 'button' || controlDef.type === 'switch' ? 80 : 140))),
               height: Math.max(targetArrayControl.height || 60, controlDefaults[controlDef.type]?.height || 60)
           });
 
           const currentTerminal = useGraphStore.getState().nodes.find(n => n.id === targetArrayControl.bindingNodeId);
           if (currentTerminal) {
+              const portType = getControlPortType(controlDef.type);
               const newInputs = currentTerminal.inputs.map(p => ({ ...p, type: `${portType}[]` }));
               const newOutputs = currentTerminal.outputs.map(p => ({ ...p, type: `${portType}[]` }));
-              useGraphStore.getState().updateNode(currentTerminal.id, { inputs: newInputs, outputs: newOutputs });
+              useGraphStore.getState().updateNode(currentTerminal.id, { inputs: newInputs, outputs: newOutputs, params: { ...currentTerminal.params, value: [] } }, true);
           }
           return;
       }
@@ -279,12 +290,25 @@ function IdeLayoutInner() {
       const existingLabels = currentControls.map(c => c.label);
       const uniqueLabel = generateUniqueLabel(controlDef.label, existingLabels);
 
+      // Terminal placement: same non-overlapping search as Palette click
+      // (drop-created terminals used to all stack at {x:100, y:100}).
+      const rootNodes = useGraphStore.getState().nodes.filter(n => !n.parent);
+      const rootRects = nodesToRects(rootNodes.map(n => ({ position: n.position, width: n.width || 120, height: n.height || 60 })));
+      const termDesired = { x: 80 + (currentControls.length % 6) * 40, y: 80 + Math.floor(currentControls.length / 6) * 50 };
+      const termPos = findNonOverlappingPosition(termDesired, rootRects, { w: 64, h: 36 });
+      const terminalDef = createTerminalForControl({
+        id: termId,
+        type: controlDef.type,
+        direction,
+        position: termPos,
+      });
+
       useGraphStore.getState().addUIControl({
         id: ctrlId,
         type: controlDef.type,
         direction,
         label: uniqueLabel,
-        defaultValue: controlDefaults[controlDef.type]?.defaultValue ?? 0,
+        defaultValue: cloneControlDefaultValue(controlDef.type),
         bindingNodeId: termId,
         x,
         y,

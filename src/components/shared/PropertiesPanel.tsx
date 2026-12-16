@@ -5,6 +5,7 @@ import { useRuntimeStore } from '../../store/useRuntimeStore';
 import { useTypeErrorStore } from '../../store/useTypeErrorStore';
 import { NodeRegistry } from '../../engine/registry';
 import { getTypeColor } from '../../lib/colors';
+import { getControlPortType } from '../../lib/controlDefaults';
 import { Panel, PanelHeader } from '../ui/panel';
 import { FieldGroup, FieldLabel, FieldInput, FieldSelect, FieldTextarea } from '../ui/field';
 import { Button } from '../ui/button';
@@ -69,7 +70,12 @@ function CommitTextarea({ value, onCommit, ...props }: { value: string | undefin
 
 export function PropertiesPanel() {
   const { selectedNodeId, selectedControlId, selectedEdgeId } = useUIStore();
-  const { nodes, uiControls, updateNode, updateUIControl, edges, removeEdge } = useGraphStore();
+  const { nodes, uiControls, updateNode, updateUIControl, edges, removeEdge, removeEdges, pushHistory } = useGraphStore();
+  // Remount key for the Cases input so cancelling a branch deletion
+  // restores the committed text instead of leaving the typed text shown.
+  const [casesResetKey, setCasesResetKey] = useState(0);
+  // Color picker fires onChange continuously; one history entry per session.
+  const colorEditRef = useRef(false);
   const portValues = useRuntimeStore(s => s.portValues);
   const typeErrors = useTypeErrorStore(s => s.errors);
 
@@ -154,8 +160,23 @@ export function PropertiesPanel() {
                     <FieldLabel>Mode</FieldLabel>
                     <FieldSelect value={activeNode.params.mode || 'boolean'} onChange={(e) => {
                         const newMode = e.target.value;
-                        const newCases = newMode === 'boolean' ? ['true', 'false'] : ['0', '1', '2'];
-                        updateNode(activeNode.id, { params: { ...activeNode.params, mode: newMode, cases: newCases, defaultCase: newMode === 'number' ? 'default' : undefined, activeCase: newCases[0] } });
+                        const oldCases: string[] = activeNode.params.cases || ['true', 'false'];
+                        // Migrate branch nodes instead of orphaning them:
+                        // boolean→number maps true→'1', false→'0';
+                        // number→boolean maps the first case→'true', the
+                        // rest (including 'default')→'false'.
+                        const mapCaseId = (caseId: string | undefined): string | undefined => {
+                          if (!caseId) return caseId;
+                          if (newMode === 'number') return caseId === 'true' ? '1' : '0';
+                          return caseId === oldCases[0] ? 'true' : 'false';
+                        };
+                        const newCases = newMode === 'boolean' ? ['true', 'false'] : ['0', '1'];
+                        pushHistory();
+                        updateNode(activeNode.id, { params: { ...activeNode.params, mode: newMode, cases: newCases, defaultCase: newMode === 'number' ? 'default' : undefined, activeCase: mapCaseId(activeNode.params.activeCase) || newCases[0] } }, true);
+                        for (const child of nodes.filter(n => n.parent === activeNode.id && n.caseId)) {
+                          const mapped = mapCaseId(child.caseId);
+                          if (mapped !== child.caseId) updateNode(child.id, { caseId: mapped }, true);
+                        }
                       }}>
                       <option value="boolean">Boolean (True/False)</option>
                       <option value="number">Number (Multi-case)</option>
@@ -164,14 +185,34 @@ export function PropertiesPanel() {
 
                   <FieldGroup>
                     <FieldLabel>Cases (comma-separated)</FieldLabel>
-                    <CommitInput value={activeNode.params.cases?.join(', ') || ''} placeholder={activeNode.params.mode === 'number' ? '0, 1, 2..5' : 'true, false'} onCommit={(raw) => {
+                    <CommitInput key={casesResetKey} value={activeNode.params.cases?.join(', ') || ''} placeholder={activeNode.params.mode === 'number' ? '0, 1, 2..5' : 'true, false'} onCommit={(raw) => {
                         const newCases = raw.split(',').map((s: string) => s.trim()).filter((s: string) => s.length > 0);
                         const finalCases = newCases.length > 0 ? newCases : ['true', 'false'];
-                        updateNode(activeNode.id, { params: { ...activeNode.params, cases: finalCases, activeCase: finalCases[0] || 'true' } });
                         const removedCases = new Set((activeNode.params.cases || []).filter((c: string) => !finalCases.includes(c)));
-                        if (removedCases.size > 0) {
-                          const orphans = nodes.filter(n => n.parent === activeNode.id && n.caseId && removedCases.has(n.caseId));
-                          if (orphans.length > 0) useGraphStore.getState().removeNodes(orphans.map(n => n.id));
+                        const orphans = removedCases.size > 0
+                          ? nodes.filter(n => n.parent === activeNode.id && n.caseId && removedCases.has(n.caseId))
+                          : [];
+                        if (orphans.length > 0 && !window.confirm(
+                          `Removing case(s) ${[...removedCases].join(', ')} will delete ${orphans.length} node(s) in those branches. Continue?`
+                        )) {
+                          setCasesResetKey(k => k + 1);
+                          return;
+                        }
+                        const nextParams = {
+                          ...activeNode.params,
+                          cases: finalCases,
+                          activeCase: finalCases.includes(activeNode.params.activeCase) ? activeNode.params.activeCase : (finalCases[0] || 'true'),
+                          defaultCase: activeNode.params.defaultCase === 'default' || finalCases.includes(activeNode.params.defaultCase)
+                            ? activeNode.params.defaultCase
+                            : (activeNode.params.mode === 'number' ? 'default' : activeNode.params.defaultCase),
+                        };
+                        if (orphans.length > 0) {
+                          // removeNodes pushes the single history entry
+                          // (pre-edit snapshot); the params update skips.
+                          useGraphStore.getState().removeNodes(orphans.map(n => n.id));
+                          updateNode(activeNode.id, { params: nextParams }, true);
+                        } else {
+                          updateNode(activeNode.id, { params: nextParams });
                         }
                       }} />
                     {activeNode.params.mode === 'number' && (
@@ -209,7 +250,10 @@ export function PropertiesPanel() {
                 </FieldGroup>
               )}
 
-              {!isCaseStructure && NodeRegistry[activeNode.type]?.params?.map(param => (
+              {/* For/While/Case have dedicated sections above covering all
+                  their registry params; the generic mapping would render
+                  them a second time as raw text inputs. */}
+              {!isCaseStructure && activeNode.type !== 'structure.forLoop' && activeNode.type !== 'structure.whileLoop' && NodeRegistry[activeNode.type]?.params?.map(param => (
                  <FieldGroup key={param.name}>
                    <FieldLabel className="capitalize">{param.name}</FieldLabel>
                    {param.type === 'boolean' ? (
@@ -235,7 +279,25 @@ export function PropertiesPanel() {
                     <span>Port</span><span>Type</span><span>Value / Connected</span>
                   </div>
                   <div className="max-h-[180px] overflow-y-auto flex flex-col">
-                    {[...(activeNode.inputs || []), ...(activeNode.outputs || [])].map((p: any) => {
+                    {(() => {
+                      // Palette/IdeLayout create nodes with empty instance
+                      // port arrays, so merge in the registry definition
+                      // (instance ports win where present). Terminals have
+                      // dynamic ports — the registry's mock input+output
+                      // pair would be wrong, so instance-only for them.
+                      const def = NodeRegistry[activeNode.type];
+                      const instancePorts = [...(activeNode.inputs || []), ...(activeNode.outputs || [])];
+                      let ports: any[];
+                      if (activeNode.type === 'io.terminal' && instancePorts.length > 0) {
+                        ports = instancePorts;
+                      } else {
+                        const merged = new Map<string, any>();
+                        for (const p of [...(def?.inputs || []), ...(def?.outputs || [])]) merged.set(p.name, p);
+                        for (const p of instancePorts) merged.set(p.name, p);
+                        ports = [...merged.values()];
+                      }
+                      return ports;
+                    })().map((p: any) => {
                       const key = `${activeNode.id}_${p.name}`;
                       const v = portValues[key];
                       const displayV = v !== undefined ? (typeof v === 'object' ? JSON.stringify(v).slice(0, 20) : String(v)) : '—';
@@ -267,11 +329,24 @@ export function PropertiesPanel() {
                  <FieldLabel>Direction</FieldLabel>
                  <FieldSelect value={activeControl.direction || 'control'} onChange={(e) => {
                       const newDirection = e.target.value as 'control' | 'indicator';
-                      updateUIControl(activeControl.id, { direction: newDirection });
+                      if (newDirection === (activeControl.direction || 'control')) return;
                       const termNode = nodes.find(n => n.id === activeControl.bindingNodeId);
+                      // Edges on the old port would dangle on a port that no
+                      // longer exists — remove them. removeEdges pushes the
+                      // single history entry when there are edges to remove.
+                      const staleEdgeIds = termNode
+                        ? edges.filter(ed => newDirection === 'indicator'
+                            ? ed.sourceNode === termNode.id && ed.sourcePort === 'output'
+                            : ed.targetNode === termNode.id && ed.targetPort === 'input').map(ed => ed.id)
+                        : [];
+                      if (staleEdgeIds.length > 0) removeEdges(staleEdgeIds);
+                      updateUIControl(activeControl.id, { direction: newDirection }, staleEdgeIds.length > 0);
                       if (termNode) {
-                        if (newDirection === 'indicator') updateNode(termNode.id, { inputs: [{ name: 'input', type: 'any', direction: 'input', id: 'input' }], outputs: [] });
-                        else updateNode(termNode.id, { inputs: [], outputs: [{ name: 'output', type: 'any', direction: 'output', id: 'output' }] });
+                        const portType = activeControl.type === 'array' && activeControl.elementDef
+                          ? `${getControlPortType(activeControl.elementDef.type, activeControl.elementDef.numberType)}[]`
+                          : getControlPortType(activeControl.type, activeControl.numberType);
+                        if (newDirection === 'indicator') updateNode(termNode.id, { inputs: [{ name: 'input', type: portType, direction: 'input', id: 'input' }], outputs: [] }, true);
+                        else updateNode(termNode.id, { inputs: [], outputs: [{ name: 'output', type: portType, direction: 'output', id: 'output' }] }, true);
                       }
                     }}>
                     <option value="control">▶ Control (Input)</option>
@@ -303,8 +378,8 @@ export function PropertiesPanel() {
                       const termNode = nodes.find(n => n.id === activeControl.bindingNodeId);
                       if (termNode) {
                         const portType = newNumberType === 'integer' ? 'integer' : 'number';
-                        if (activeControl.direction === 'indicator') updateNode(termNode.id, { inputs: [{ name: 'input', type: portType, direction: 'input', id: 'input' }] });
-                        else updateNode(termNode.id, { outputs: [{ name: 'output', type: portType, direction: 'output', id: 'output' }] });
+                        if (activeControl.direction === 'indicator') updateNode(termNode.id, { inputs: [{ name: 'input', type: portType, direction: 'input', id: 'input' }] }, true);
+                        else updateNode(termNode.id, { outputs: [{ name: 'output', type: portType, direction: 'output', id: 'output' }] }, true);
                       }
                     }}>
                     <option value="real">DBL (Real)</option>
@@ -336,11 +411,15 @@ export function PropertiesPanel() {
                 <>
                   <FieldGroup>
                     <FieldLabel>Color (On/Active)</FieldLabel>
-                    <input type="color" value={activeControl.colorOn || '#2E7D32'} onChange={(e) => updateUIControl(activeControl.id, { colorOn: e.target.value })} className="w-full h-8 rounded-md border border-input cursor-pointer" />
+                    <input type="color" value={activeControl.colorOn || '#2E7D32'}
+                      onBlur={() => { colorEditRef.current = false; }}
+                      onChange={(e) => { if (!colorEditRef.current) { colorEditRef.current = true; pushHistory(); } updateUIControl(activeControl.id, { colorOn: e.target.value }, true); }} className="w-full h-8 rounded-md border border-input cursor-pointer" />
                   </FieldGroup>
                   <FieldGroup>
                     <FieldLabel>Color (Off/Inactive)</FieldLabel>
-                    <input type="color" value={activeControl.colorOff || '#E5E7EB'} onChange={(e) => updateUIControl(activeControl.id, { colorOff: e.target.value })} className="w-full h-8 rounded-md border border-input cursor-pointer" />
+                    <input type="color" value={activeControl.colorOff || '#E5E7EB'}
+                      onBlur={() => { colorEditRef.current = false; }}
+                      onChange={(e) => { if (!colorEditRef.current) { colorEditRef.current = true; pushHistory(); } updateUIControl(activeControl.id, { colorOff: e.target.value }, true); }} className="w-full h-8 rounded-md border border-input cursor-pointer" />
                   </FieldGroup>
                 </>
               )}
@@ -349,9 +428,21 @@ export function PropertiesPanel() {
                  <FieldGroup>
                    <FieldLabel>Default Value</FieldLabel>
                    {activeControl.type === 'button' || activeControl.type === 'switch' ? (
-                       <input type="checkbox" checked={!!activeControl.defaultValue} onChange={(e) => updateUIControl(activeControl.id, { defaultValue: e.target.checked })} className="w-4 h-4 rounded border-input" />
+                       <input type="checkbox" checked={!!activeControl.defaultValue} onChange={(e) => {
+                         // Write both copies: the engine reads terminal
+                         // params.value before control.defaultValue.
+                         updateUIControl(activeControl.id, { defaultValue: e.target.checked });
+                         const termNode = nodes.find(n => n.id === activeControl.bindingNodeId);
+                         if (termNode) updateNode(termNode.id, { params: { ...termNode.params, value: e.target.checked } }, true);
+                       }} className="w-4 h-4 rounded border-input" />
                    ) : (
-                       <CommitInput type="number" value={activeControl.defaultValue ?? ''} onCommit={(raw) => updateUIControl(activeControl.id, { defaultValue: Number(raw) })} />
+                       <CommitInput type="number" value={activeControl.defaultValue ?? ''} onCommit={(raw) => {
+                         const value = Number(raw);
+                         if (!Number.isFinite(value)) return;
+                         updateUIControl(activeControl.id, { defaultValue: value });
+                         const termNode = nodes.find(n => n.id === activeControl.bindingNodeId);
+                         if (termNode) updateNode(termNode.id, { params: { ...termNode.params, value } }, true);
+                       }} />
                    )}
                  </FieldGroup>
               )}

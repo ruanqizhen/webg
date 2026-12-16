@@ -4,7 +4,7 @@ import { NodeRegistry } from '../../engine/registry';
 import { getNodeColor } from '../../lib/colors';
 import { useGraphStore } from '../../store/useGraphStore';
 import { generateId, generateUniqueLabel } from '../../lib/utils';
-import { controlDefaults } from '../../lib/controlDefaults';
+import { controlDefaults, cloneControlDefaultValue, createTerminalForControl } from '../../lib/controlDefaults';
 import { Panel, PanelHeader } from '../ui/panel';
 import { FieldInput } from '../ui/field';
 import { findNonOverlappingPosition, nodesToRects, controlsToRects } from '../../lib/layout';
@@ -141,25 +141,12 @@ export function Palette() {
     const termDesired = { x: 80 + (existingControls.length % 6) * 40, y: 80 + Math.floor(existingControls.length / 6) * 50 };
     const termPos = findNonOverlappingPosition(termDesired, rootRects, { w: 64, h: 36 });
 
-    const terminalDef: any = {
+    const terminalDef = createTerminalForControl({
       id: termId,
-      type: 'io.terminal',
+      type: controlDef.type,
+      direction,
       position: termPos,
-      inputs: [],
-      outputs: [],
-      params: { value: controlDef.type === 'button' || controlDef.type === 'switch' ? false : 0 }
-    };
-    const getPortType = (type: string) => {
-      if (type === 'button' || type === 'switch' || type === 'indicatorLight') return 'boolean';
-      if (type === 'textLabel') return 'string';
-      return 'number';
-    };
-    const portType = getPortType(controlDef.type);
-    if (controlDef.direction === 'indicator') {
-       terminalDef.inputs = [{ name: 'input', type: portType, direction: 'input', id: 'input' }];
-    } else {
-       terminalDef.outputs = [{ name: 'output', type: portType, direction: 'output', id: 'output' }];
-    }
+    });
     const existingLabels = uiControls.map(c => c.label);
     const uniqueLabel = generateUniqueLabel(controlDef.label, existingLabels);
     addUIControl({
@@ -167,7 +154,7 @@ export function Palette() {
       type: controlDef.type,
       direction,
       label: uniqueLabel,
-      defaultValue: controlDefaults[controlDef.type]?.defaultValue ?? 0,
+      defaultValue: cloneControlDefaultValue(controlDef.type),
       bindingNodeId: termId,
       x: uiPos.x,
       y: uiPos.y,
